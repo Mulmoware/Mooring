@@ -1,0 +1,418 @@
+/** 数据库类型；旧配置没有这个字段时按 postgres */
+export type Engine = "postgres" | "mysql" | "redis";
+export type Env = "local" | "dev" | "test" | "pre" | "prod";
+export type SslMode = "disable" | "prefer" | "require" | "verify-full";
+
+export interface ConnectionConfig {
+  id: string;
+  engine: Engine;
+  name: string;
+  group: string;
+  env: Env;
+  host: string;
+  port: number;
+  user: string;
+  database: string;
+  sslMode: SslMode;
+  connectTimeout: number;
+  queryTimeout: number;
+  maxRows: number;
+  readOnly: boolean;
+  params: [string, string][];
+}
+
+export interface ConnectionInfo extends ConnectionConfig {
+  connected: boolean;
+  serverVersion: string | null;
+}
+
+export type ColumnKind = "number" | "bool" | "json" | "time" | "binary" | "text";
+
+export interface Column {
+  name: string;
+  typeName: string;
+  kind: ColumnKind;
+}
+
+export type QueryEvent =
+  | { type: "started"; resultId: string; columns: Column[] }
+  | { type: "progress"; rows: number };
+
+export interface QuerySummary {
+  resultId: string;
+  columns: Column[];
+  rows: number;
+  truncated: boolean;
+  elapsedMs: number;
+  affected: number | null;
+  returnsRows: boolean;
+}
+
+export interface DbError {
+  kind: "db";
+  code: string;
+  message: string;
+  detail: string | null;
+  hint: string | null;
+  position: number | null;
+}
+
+export type Reason =
+  | "nameRequired"
+  | "hostRequired"
+  | "userRequired"
+  | "maxRowsZero"
+  | "multipleStatements"
+  | "emptySql"
+  | "queryRunning"
+  | "groupNameRequired"
+  | "groupNotEmpty"
+  | "readOnly"
+  | "wrongEngine";
+
+export type AppError =
+  | DbError
+  | { kind: "connection" | "tlsInit" | "keychain" | "io" | "client"; message: string }
+  | { kind: "invalid"; reason: Reason }
+  | { kind: "unknownConnection" }
+  | { kind: "unknownResult" };
+
+export type Cell = string | null;
+
+// ---------------- 元数据 ----------------
+
+export interface DatabaseList {
+  current: string;
+  databases: string[];
+}
+
+export interface SchemaInfo {
+  name: string;
+  tables: number;
+}
+
+export type TableKind = "table" | "partitioned" | "view" | "matview" | "foreign";
+
+export interface TableInfo {
+  name: string;
+  kind: TableKind;
+  rows: number | null;
+  comment: string | null;
+}
+
+export interface ColumnDef {
+  name: string;
+  typeName: string;
+  notNull: boolean;
+  default: string | null;
+  comment: string | null;
+  pk: boolean;
+  fk: boolean;
+  indexed: boolean;
+}
+
+export interface IndexDef {
+  name: string;
+  kind: "primary" | "unique" | "partial" | "normal";
+  columns: string;
+  predicate: string | null;
+  sizeBytes: number | null;
+  scans: number | null;
+  definition: string;
+  constraint: boolean;
+}
+
+export interface ForeignKey {
+  name: string;
+  fromSchema: string;
+  fromTable: string;
+  fromColumns: string[];
+  toSchema: string;
+  toTable: string;
+  toColumns: string[];
+  onDelete: "a" | "r" | "c" | "n" | "d";
+  definition: string;
+}
+
+export interface TableStats {
+  rows: number | null;
+  tableBytes: number;
+  indexBytes: number;
+  liveTuples: number | null;
+  deadTuples: number | null;
+  lastVacuum: string | null;
+  lastAnalyze: string | null;
+  seqScans: number | null;
+  idxScans: number | null;
+}
+
+export interface TableStructure {
+  schema: string;
+  name: string;
+  kind: TableKind;
+  comment: string | null;
+  columns: ColumnDef[];
+  indexes: IndexDef[];
+  references: ForeignKey[];
+  referencedBy: ForeignKey[];
+  stats: TableStats;
+  /** 完整（数据库原样）的 DDL */
+  ddl: string;
+  /** 同一份 DDL 拆成带规则标签的行，用来生成「初始化用」版本 */
+  ddlLines: DdlLine[];
+}
+
+/** DDL 片段：tag 是所属规则；add 表示勾选规则时才加上（IF NOT EXISTS） */
+export interface DdlPart {
+  text: string;
+  tag?: string;
+  add?: boolean;
+}
+
+export interface DdlLine {
+  /** 整行属于这条规则 */
+  drop?: string;
+  parts: DdlPart[];
+}
+
+export type FilterOp = "eq" | "ne" | "gt" | "ge" | "lt" | "le" | "contains" | "isnull" | "notnull";
+
+export interface Filter {
+  column: string;
+  op: FilterOp;
+  value: string;
+}
+
+export interface BrowseRequest {
+  schema: string;
+  table: string;
+  filters: Filter[];
+  sortColumn: string | null;
+  sortDesc: boolean;
+  limit: number;
+  offset: number;
+}
+
+// ---------------- Redis ----------------
+
+export interface RedisOverview {
+  serverVersion: string;
+  databases: number;
+  keyspace: { index: number; keys: number }[];
+  /** 字节；没权限读 INFO memory 时为 null */
+  usedMemory: number | null;
+  latencyMs: number;
+}
+
+export type RedisType = "string" | "hash" | "list" | "set" | "zset" | "stream" | (string & {});
+
+export interface RedisKey {
+  key: string;
+  type: RedisType;
+  /** 毫秒；-1 永久 */
+  ttlMs: number;
+}
+
+export interface ScanPage {
+  /** "0" 表示扫描结束 */
+  cursor: string;
+  keys: RedisKey[];
+  total: number;
+}
+
+export interface RedisBytes {
+  text: string;
+  utf8: boolean;
+  /** 非 UTF-8 时的十六进制 */
+  hex: string | null;
+}
+
+export type RedisValue =
+  | { type: "string"; value: RedisBytes; size: number; truncated: boolean }
+  | { type: "hash"; fields: [RedisBytes, RedisBytes][] }
+  | { type: "list"; items: RedisBytes[] }
+  | { type: "set"; members: RedisBytes[] }
+  | { type: "zset"; members: [RedisBytes, number][] }
+  | { type: "stream"; entries: [string, [RedisBytes, RedisBytes][]][] }
+  | { type: "other"; kind: string };
+
+export interface RedisKeyDetail {
+  key: string;
+  ttlMs: number;
+  encoding: string | null;
+  memory: number | null;
+  length: number;
+  value: RedisValue;
+  partial: boolean;
+}
+
+export type RedisEdit =
+  | { op: "setString"; key: string; value: string; keepTtl: boolean }
+  | { op: "hashSet"; key: string; field: string; value: string }
+  | { op: "hashDel"; key: string; field: string }
+  | { op: "delete"; key: string }
+  | { op: "setTtl"; key: string; seconds: number | null };
+
+export type RunStatus = "ok" | "err" | "cancel";
+
+/** 一条查询历史，见 src-tauri/src/history.rs */
+export interface HistoryEntry {
+  id: string;
+  /** Unix 毫秒 */
+  at: number;
+  connId: string;
+  connName: string;
+  engine: Engine;
+  env: Env;
+  database: string;
+  sql: string;
+  status: RunStatus;
+  elapsedMs: number;
+  rows?: number;
+  affected?: number;
+  error?: string;
+  saved: boolean;
+}
+
+export interface HistoryInput {
+  connId: string;
+  database?: string | null;
+  sql: string;
+  status: RunStatus;
+  elapsedMs: number;
+  rows?: number;
+  affected?: number;
+  error?: string;
+}
+
+export type HistoryFilter = "all" | "ok" | "fail" | "saved";
+
+export interface HistoryPage {
+  total: number;
+  matched: number;
+  items: HistoryEntry[];
+}
+
+// ---------------- 表数据编辑（见 src-tauri/src/edit.rs） ----------------
+
+export type EditValue = { kind: "null" } | { kind: "default" } | { kind: "text"; value: string };
+
+export interface TableEdit {
+  schema: string;
+  table: string;
+  key: string[];
+  numeric: string[];
+  updates: { key: Cell[]; set: { column: string; value: EditValue }[] }[];
+  inserts: { column: string; value: EditValue }[][];
+  deletes: Cell[][];
+}
+
+export interface EditStatement {
+  sql: string;
+  oneRow: boolean;
+}
+
+export type ApplyResult =
+  | { status: "ok"; counts: number[] }
+  /** index：第几条语句失败（等于语句数时是 COMMIT 失败），已整体回滚 */
+  | { status: "failed"; index: number; error: AppError };
+
+// ---------------- 导出 ----------------
+
+export type ExportFormat = "csv" | "json" | "xlsx" | "sql" | "md";
+export type TextEncoding = "utf8-bom" | "utf8" | "gbk";
+
+/** 各格式的选项放在一起；后端只看当前格式用得到的 */
+export interface ExportSpec {
+  format: ExportFormat;
+  sep: string;
+  encoding: TextEncoding;
+  nullAs: string;
+  header: boolean;
+  ndjson: boolean;
+  indent: boolean;
+  bigAsString: boolean;
+  keepNulls: boolean;
+  sheet: string;
+  keepTimeText: boolean;
+  freeze: boolean;
+  numbers: boolean;
+  table: string;
+  batch: number;
+  ddl: string | null;
+  onConflict: boolean;
+  mysql: boolean;
+  align: boolean;
+}
+
+export type ExportSource =
+  /** range：[start, end) 行，只导出选中的行 */
+  | { kind: "result"; resultId: string; range?: [number, number] }
+  | {
+      kind: "table";
+      connId: string;
+      database: string | null;
+      schema: string;
+      table: string;
+      filters: Filter[];
+      sortColumn: string | null;
+      sortDesc: boolean;
+    };
+
+export interface ExportPreview {
+  columns: Column[];
+  /** 前 3 行写出来的样子；Excel 为 null */
+  text: string | null;
+  bytesPerRow: number;
+  rows: number | null;
+}
+
+export type ExportEvent = { type: "started"; jobId: string } | { type: "progress"; rows: number; bytes: number };
+
+export interface ExportResult {
+  rows: number;
+  bytes: number;
+  cancelled: boolean;
+}
+
+/** 整个应用的内存（字节）：和活动监视器 / 任务管理器的口径一致 */
+export interface AppMemory {
+  total: number;
+  /** Rust 主进程（查询结果缓存在这里） */
+  main: number;
+  /** 界面所在的 WebView 进程（界面、GPU、网络） */
+  webview: number;
+  webviewProcesses: number;
+}
+
+// ---------------- 表设计器 ----------------
+
+export interface DesignColumn {
+  name: string;
+  /** 完整类型：MySQL 带字段单独设置的字符集 / 排序规则，PG 带 COLLATE */
+  typeSql: string;
+  nullable: boolean;
+  /** 默认值的 SQL 写法；MySQL 自增为 AUTO_INCREMENT，PG 标识列为 GENERATED … AS IDENTITY */
+  defaultSql: string | null;
+  comment: string;
+  pk: boolean;
+  /** MySQL 改字段时要原样带上的部分（ON UPDATE、生成列、INVISIBLE）；PG 生成列的表达式 */
+  extra: string | null;
+  /** 生成列：只能改名字和注释 */
+  generated: boolean;
+}
+
+export interface TableDesign {
+  columns: DesignColumn[];
+  pkName: string | null;
+  rows: number | null;
+  engine: string | null;
+  charset: string | null;
+  collation: string | null;
+  dbCharset: string;
+  dbCollation: string;
+  engines: string[];
+  /** [排序规则, 字符集, 是否该字符集的默认] */
+  collations: [string, string, boolean][];
+  backslash: boolean;
+}

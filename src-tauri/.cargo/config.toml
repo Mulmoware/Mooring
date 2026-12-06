@@ -1,0 +1,7 @@
+# 开发版（tauri dev / cargo run）编译后先用 Developer ID 签名再运行。
+# 签名身份固定，钥匙串点一次「始终允许」后，重新编译也不会再弹授权框。
+[target.aarch64-apple-darwin]
+runner = "scripts/dev-sign-run.sh"
+
+[target.x86_64-apple-darwin]
+runner = "scripts/dev-sign-run.sh"

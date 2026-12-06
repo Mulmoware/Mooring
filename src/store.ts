@@ -1,0 +1,570 @@
+import { useSyncExternalStore } from "react";
+import { api, toAppError, type ConnectionInput } from "@/lib/api";
+import { isConnectionFailure } from "@/lib/errors";
+import { getGeneral } from "@/settings/general";
+import type { SettingsSection } from "@/features/settings/SettingsDialog";
+import type { ExportRequest } from "@/features/export/model";
+import type {
+  AppError,
+  Column,
+  ConnectionInfo,
+  DatabaseList,
+  Engine,
+  Filter,
+  HistoryInput,
+  QueryEvent,
+  QuerySummary,
+  SchemaInfo,
+  TableInfo,
+  TableStructure,
+} from "@/lib/types";
+
+export type ConnStatus = "off" | "connecting" | "on" | "error";
+
+export interface ConnState extends ConnectionInfo {
+  status: ConnStatus;
+  error?: AppError;
+}
+
+export type RunState =
+  | { kind: "idle" }
+  | { kind: "running"; startedAt: number; rows: number; resultId?: string; columns?: Column[] }
+  | { kind: "done"; summary: QuerySummary }
+  | { kind: "error"; error: AppError; sql: string; offset: number; elapsedMs: number }
+  | { kind: "cancelled"; elapsedMs: number };
+
+/** 表标签的子页：数据，或结构的各部分 */
+export type TableSub = "data" | "columns" | "indexes" | "fks" | "ddl" | "stats";
+
+export interface TableTab {
+  /** null：连接配置里的默认库 */
+  database: string | null;
+  schema: string;
+  name: string;
+  sub: TableSub;
+  filters: Filter[];
+  sortColumn: string | null;
+  sortDesc: boolean;
+  pageSize: number;
+  page: number;
+  /** 最近一次执行的浏览 SQL */
+  sql: string;
+  estimate: number | null;
+  exact: number | null;
+  /** 行详情里显示的行（当前页内下标） */
+  detailRow: number | null;
+}
+
+/** 表设计器标签：table 为 null 时是新建表 */
+export interface DesignerTab {
+  database: string | null;
+  schema: string;
+  table: string | null;
+}
+
+export type Loadable<T> = { status: "loading" } | { status: "ok"; data: T } | { status: "error"; error: AppError };
+
+export interface Tab {
+  id: string;
+  /** 表标签：浏览一张表的数据和结构；没有时是查询标签 */
+  table?: TableTab;
+  /** 表设计器标签 */
+  designer?: DesignerTab;
+  connId: string;
+  /** 标签序号，标题由界面按当前语言生成（“查询 3” / “Query 3”） */
+  seq: number;
+  sql: string;
+  run: RunState;
+  cursor: { line: number; col: number };
+}
+
+interface State {
+  conns: ConnState[];
+  /** 分组顺序，包含空分组 */
+  groups: string[];
+  tabs: Tab[];
+  activeTabId: string | null;
+  /** group：从分组右键“新建连接”打开时预选的分组 */
+  dialog: { open: boolean; group?: string };
+  settings: { open: boolean; section: SettingsSection };
+  /** 查询历史页（⌘Y）盖在标签内容上；rev 每记一条加一，打开的历史页据此刷新 */
+  history: { open: boolean; rev: number };
+  /** 导出对话框；null 为关闭 */
+  exportReq: ExportRequest | null;
+  /** 对象树的数据，键见 metaKey */
+  databases: Record<string, Loadable<DatabaseList>>;
+  schemas: Record<string, Loadable<SchemaInfo[]>>;
+  tables: Record<string, Loadable<TableInfo[]>>;
+  structures: Record<string, Loadable<TableStructure>>;
+  /** 对象树节点展开状态；没有记录时用各层的默认值 */
+  expanded: Record<string, boolean>;
+}
+
+let state: State = {
+  conns: [],
+  groups: [],
+  tabs: [],
+  activeTabId: null,
+  dialog: { open: false },
+  settings: { open: false, section: "appearance" },
+  history: { open: false, rev: 0 },
+  exportReq: null,
+  databases: {},
+  schemas: {},
+  tables: {},
+  structures: {},
+  expanded: {},
+};
+
+/** 对象树和结构缓存的键；db 为 null 表示默认库 */
+export const metaKey = (...parts: (string | null)[]) => parts.map((p) => p ?? "").join("\u001f");
+const listeners = new Set<() => void>();
+
+function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
+  state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) };
+  listeners.forEach((l) => l());
+}
+
+export function useStore<T>(sel: (s: State) => T): T {
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => sel(state),
+  );
+}
+
+export const getState = () => state;
+
+/** 连接的数据库类型（找不到时按 PostgreSQL） */
+export const engineOf = (connId: string): Engine => state.conns.find((c) => c.id === connId)?.engine ?? "postgres";
+
+function patchConn(id: string, patch: Partial<ConnState>) {
+  set((s) => ({ conns: s.conns.map((c) => (c.id === id ? { ...c, ...patch } : c)) }));
+}
+
+function patchTab(id: string, patch: Partial<Tab> | ((t: Tab) => Partial<Tab>)) {
+  set((s) => ({
+    tabs: s.tabs.map((t) => (t.id === id ? { ...t, ...(typeof patch === "function" ? patch(t) : patch) } : t)),
+  }));
+}
+
+type MetaMap = "databases" | "schemas" | "tables" | "structures";
+
+async function loadInto<T>(map: MetaMap, key: string, force: boolean, fn: () => Promise<T>) {
+  const cur = state[map][key];
+  if (!force && cur && cur.status !== "error") return;
+  set((s) => ({ [map]: { ...s[map], [key]: { status: "loading" } } }) as Partial<State>);
+  try {
+    const data = await fn();
+    set((s) => ({ [map]: { ...s[map], [key]: { status: "ok", data } } }) as Partial<State>);
+  } catch (e) {
+    set((s) => ({ [map]: { ...s[map], [key]: { status: "error", error: toAppError(e) } } }) as Partial<State>);
+  }
+}
+
+/** 去掉某个连接的对象树缓存（断开、重连、刷新时） */
+function dropMeta(connId: string) {
+  const prefix = metaKey(connId) + "\u001f";
+  const keep = <T,>(m: Record<string, T>) =>
+    Object.fromEntries(Object.entries(m).filter(([k]) => k !== metaKey(connId) && !k.startsWith(prefix)));
+  set((s) => ({
+    databases: keep(s.databases),
+    schemas: keep(s.schemas),
+    tables: keep(s.tables),
+    structures: keep(s.structures),
+  }));
+}
+
+const DEFAULT_PAGE = 100;
+let tabSeq = 0;
+const cancelRequested = new Set<string>();
+
+export const actions = {
+  async loadConnections() {
+    const [list, groups] = await Promise.all([api.listConnections(), api.listGroups()]);
+    // 保留界面上的连接状态（连接中 / 失败），只刷新配置
+    const prev = new Map(state.conns.map((c) => [c.id, c]));
+    set({
+      groups,
+      conns: list.map((c) => {
+        const p = prev.get(c.id);
+        const status: ConnStatus = c.connected ? "on" : p?.status === "connecting" || p?.status === "error" ? p.status : "off";
+        return { ...c, status, error: p?.error };
+      }),
+    });
+  },
+
+  async addGroup(name: string) {
+    set({ groups: await api.addGroup(name) });
+  },
+
+  async removeGroup(name: string) {
+    set({ groups: await api.removeGroup(name) });
+  },
+
+  async moveConnection(id: string, group: string) {
+    const conn = state.conns.find((c) => c.id === id);
+    if (!conn || conn.group === group) return;
+    const groups = await api.moveConnection(id, group);
+    set((s) => ({ groups, conns: s.conns.map((c) => (c.id === id ? { ...c, group } : c)) }));
+  },
+
+  openDialog(group?: string) {
+    set({ dialog: { open: true, group } });
+  },
+  closeDialog() {
+    set({ dialog: { open: false } });
+  },
+
+  openSettings(section?: SettingsSection) {
+    set((s) => ({ settings: { open: true, section: section ?? s.settings.section } }));
+  },
+  closeSettings() {
+    set((s) => ({ settings: { ...s.settings, open: false } }));
+  },
+
+  openExport(req: ExportRequest) {
+    set({ exportReq: req });
+  },
+  closeExport() {
+    set({ exportReq: null });
+  },
+
+  async saveAndConnect(input: ConnectionInput) {
+    const cfg = await api.saveConnection(input);
+    const groups = await api.listGroups();
+    set((s) => {
+      const exists = s.conns.some((c) => c.id === cfg.id);
+      const next: ConnState = { ...cfg, connected: false, serverVersion: null, status: "off" };
+      return { groups, conns: exists ? s.conns.map((c) => (c.id === cfg.id ? next : c)) : [...s.conns, next] };
+    });
+    set({ dialog: { open: false } });
+    actions.openQueryTab(cfg.id);
+    await actions.connect(cfg.id);
+  },
+
+  async connect(id: string) {
+    dropMeta(id);
+    patchConn(id, { status: "connecting", error: undefined });
+    try {
+      const r = await api.connect(id);
+      patchConn(id, { status: "on", connected: true, serverVersion: r.serverVersion });
+    } catch (e) {
+      patchConn(id, { status: "error", connected: false, error: toAppError(e) });
+    }
+  },
+
+  /** 点击侧边栏连接：已有该连接的标签就切过去，否则新开一个查询标签 */
+  openQueryTab(connId: string, forceNew = false) {
+    const existing = !forceNew && state.tabs.find((t) => t.connId === connId && !t.table && !t.designer);
+    if (existing) {
+      set((s) => ({ activeTabId: existing.id, history: { ...s.history, open: false } }));
+    } else {
+      const id = `tab-${++tabSeq}`;
+      const tab: Tab = { id, connId, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 } };
+      set((s) => ({ tabs: [...s.tabs, tab], activeTabId: id, history: { ...s.history, open: false } }));
+    }
+    const conn = state.conns.find((c) => c.id === connId);
+    if (conn && (conn.status === "off" || conn.status === "error")) void actions.connect(connId);
+  },
+
+  async disconnect(id: string) {
+    await api.disconnect(id);
+    dropMeta(id);
+    await actions.loadConnections();
+  },
+
+  // ---------------- 对象树 ----------------
+
+  toggle(key: string, fallback: boolean) {
+    set((s) => ({ expanded: { ...s.expanded, [key]: !(s.expanded[key] ?? fallback) } }));
+  },
+  expand(key: string) {
+    set((s) => ({ expanded: { ...s.expanded, [key]: true } }));
+  },
+
+  loadDatabases(connId: string, force = false) {
+    return loadInto("databases", metaKey(connId), force, () => api.listDatabases(connId));
+  },
+  loadSchemas(connId: string, db: string | null, force = false) {
+    return loadInto("schemas", metaKey(connId, db), force, () => api.listSchemas(connId, db));
+  },
+  loadTables(connId: string, db: string | null, schema: string, force = false) {
+    return loadInto("tables", metaKey(connId, db, schema), force, () => api.listTables(connId, db, schema));
+  },
+  loadStructure(connId: string, db: string | null, schema: string, name: string, force = false) {
+    return loadInto("structures", metaKey(connId, db, schema, name), force, () =>
+      api.tableStructure(connId, db, schema, name),
+    );
+  },
+  refreshTree(connId: string) {
+    dropMeta(connId);
+    // MySQL 的对象树从库（schema 层）开始
+    if (engineOf(connId) === "mysql") void actions.loadSchemas(connId, null, true);
+    else void actions.loadDatabases(connId);
+  },
+
+  // ---------------- 表标签 ----------------
+
+  openTableTab(
+    connId: string,
+    database: string | null,
+    schema: string,
+    name: string,
+    sub: TableSub = "data",
+    filters?: Filter[],
+  ) {
+    const existing = state.tabs.find(
+      (t) => t.connId === connId && t.table && t.table.database === database && t.table.schema === schema && t.table.name === name,
+    );
+    if (existing) {
+      set((s) => ({ activeTabId: existing.id, history: { ...s.history, open: false } }));
+      if (existing.table!.sub !== sub) actions.setTableSub(existing.id, sub);
+      if (filters) void actions.browse(existing.id, { filters });
+      return;
+    }
+    const id = `tab-${++tabSeq}`;
+    const table: TableTab = {
+      database, schema, name, sub, filters: filters ?? [], sortColumn: null, sortDesc: false,
+      pageSize: DEFAULT_PAGE, page: 0, sql: "", estimate: null, exact: null, detailRow: null,
+    };
+    const tab: Tab = { id, connId, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 }, table };
+    set((s) => ({ tabs: [...s.tabs, tab], activeTabId: id, history: { ...s.history, open: false } }));
+    if (sub === "data") void actions.browse(id);
+    else void actions.loadStructure(connId, database, schema, name);
+  },
+
+  /** 打开表设计器；同一张表已经开着就切过去。table 为 null 时新建表 */
+  openDesigner(connId: string, database: string | null, schema: string, table: string | null) {
+    const existing =
+      table !== null &&
+      state.tabs.find(
+        (t) => t.connId === connId && t.designer && t.designer.database === database && t.designer.schema === schema && t.designer.table === table,
+      );
+    if (existing) {
+      set((s) => ({ activeTabId: existing.id, history: { ...s.history, open: false } }));
+      return;
+    }
+    const id = `tab-${++tabSeq}`;
+    const tab: Tab = { id, connId, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 }, designer: { database, schema, table } };
+    set((s) => ({ tabs: [...s.tabs, tab], activeTabId: id, history: { ...s.history, open: false } }));
+  },
+
+  /** 设计器建表、改名后：标签改成指向这张表 */
+  setDesignerTable(tabId: string, table: string) {
+    patchTab(tabId, (t) => (t.designer ? { designer: { ...t.designer, table } } : {}));
+  },
+
+  /** 表结构改过之后：刷新对象树里的表列表，丢掉这些表的结构缓存，开着的表标签重新读取结构 */
+  tableChanged(connId: string, database: string | null, schema: string, names: string[]) {
+    void actions.loadTables(connId, database, schema, true);
+    const keys = names.map((n) => metaKey(connId, database, schema, n));
+    set((s) => ({ structures: Object.fromEntries(Object.entries(s.structures).filter(([k]) => !keys.includes(k))) }));
+    for (const t of state.tabs) {
+      const tt = t.table;
+      if (t.connId === connId && tt && tt.database === database && tt.schema === schema && names.includes(tt.name))
+        void actions.loadStructure(connId, database, schema, tt.name, true);
+    }
+  },
+
+  setTableSub(tabId: string, sub: TableSub) {
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab?.table) return;
+    patchTab(tabId, { table: { ...tab.table, sub } });
+    const { database, schema, name } = tab.table;
+    // 结构在数据页也要用（字段类型、主键），任何子页都预先加载
+    void actions.loadStructure(tab.connId, database, schema, name);
+    if (sub === "data" && tab.run.kind === "idle") void actions.browse(tabId);
+  },
+
+  /** 修改筛选 / 排序 / 分页后重新查询；筛选变了就重新估算行数 */
+  async browse(tabId: string, patch: Partial<TableTab> = {}) {
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab?.table || tab.run.kind === "running") return;
+    const filtersChanged = "filters" in patch;
+    const tt: TableTab = {
+      ...tab.table,
+      ...patch,
+      detailRow: null,
+      ...(filtersChanged ? { page: 0, exact: null, estimate: null } : {}),
+    };
+    patchTab(tabId, { table: tt });
+    const { database, schema, name, filters } = tt;
+    void actions.loadStructure(tab.connId, database, schema, name);
+    if (filtersChanged || (tt.estimate === null && tt.exact === null)) {
+      api
+        .estimateRows(tab.connId, database, schema, name, filters)
+        .then((n) => patchTable(tabId, { estimate: n }))
+        .catch(() => {});
+    }
+    await execute(tabId, tt.sql, 0, () =>
+      api.browseTable(
+        tab.connId,
+        database,
+        { schema, table: name, filters, sortColumn: tt.sortColumn, sortDesc: tt.sortDesc, limit: tt.pageSize, offset: tt.page * tt.pageSize },
+        (ev) => onEvent(tabId, ev),
+      ).then((r) => {
+        patchTable(tabId, { sql: r.sql });
+        return r.summary;
+      }),
+    );
+  },
+
+  async countExact(tabId: string) {
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab?.table) return;
+    const { database, schema, name, filters } = tab.table;
+    try {
+      const n = await api.countRows(tab.connId, database, schema, name, filters);
+      patchTable(tabId, { exact: n });
+    } catch (e) {
+      patchTab(tabId, (t) => (t.run.kind === "done" ? {} : { run: { kind: "error", error: toAppError(e), sql: "", offset: 0, elapsedMs: 0 } }));
+    }
+  },
+
+  setDetailRow(tabId: string, row: number | null) {
+    patchTable(tabId, { detailRow: row });
+  },
+
+  /** 用给定 SQL 开一个新查询标签 */
+  openSqlTab(connId: string, sql: string) {
+    actions.openQueryTab(connId, true);
+    const id = state.activeTabId;
+    if (id) patchTab(id, { sql });
+  },
+
+  selectTab(id: string) {
+    set((s) => ({ activeTabId: id, history: { ...s.history, open: false } }));
+  },
+
+  // ---------------- 查询历史 ----------------
+
+  openHistory() {
+    set((s) => ({ history: { ...s.history, open: true } }));
+  },
+  closeHistory() {
+    set((s) => ({ history: { ...s.history, open: false } }));
+  },
+  toggleHistory() {
+    set((s) => ({ history: { ...s.history, open: !s.history.open } }));
+  },
+  /** 历史在别处被改过（比如设置里清空），让打开的历史页重新加载 */
+  historyChanged() {
+    set((s) => ({ history: { ...s.history, rev: s.history.rev + 1 } }));
+  },
+
+  closeTab(id: string) {
+    const tab = state.tabs.find((t) => t.id === id);
+    if (tab) releaseResult(tab.run);
+    set((s) => {
+      const idx = s.tabs.findIndex((t) => t.id === id);
+      const tabs = s.tabs.filter((t) => t.id !== id);
+      const activeTabId = s.activeTabId === id ? (tabs[Math.min(idx, tabs.length - 1)]?.id ?? null) : s.activeTabId;
+      return { tabs, activeTabId };
+    });
+  },
+
+  setSql(tabId: string, sql: string) {
+    patchTab(tabId, { sql });
+  },
+
+  setCursor(tabId: string, line: number, col: number) {
+    patchTab(tabId, { cursor: { line, col } });
+  },
+
+  /** offset：sql 在编辑器文档里的起点（只运行选中部分时不为 0），用于定位报错 */
+  async run(tabId: string, sql: string, offset = 0) {
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab || tab.run.kind === "running" || !sql.trim()) return;
+    await execute(tabId, sql, offset, () => api.runQuery(tab.connId, null, sql, (ev) => onEvent(tabId, ev)));
+  },
+
+  async cancel(tabId: string) {
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab || tab.run.kind !== "running") return;
+    cancelRequested.add(tabId);
+    await api.cancelQuery(tab.connId, tab.table?.database ?? null);
+  },
+};
+
+function patchTable(tabId: string, patch: Partial<TableTab>) {
+  patchTab(tabId, (t) => (t.table ? { table: { ...t.table, ...patch } } : {}));
+}
+
+function onEvent(tabId: string, ev: QueryEvent) {
+  patchTab(tabId, (t) => {
+    if (t.run.kind !== "running") return {};
+    if (ev.type === "started") return { run: { ...t.run, resultId: ev.resultId, columns: ev.columns } };
+    return { run: { ...t.run, rows: ev.rows } };
+  });
+}
+
+/** 查询标签和表标签共用的执行流程：状态切换、取消识别、连接状态同步 */
+async function execute(tabId: string, sql: string, offset: number, fn: () => Promise<QuerySummary>) {
+  const tab = state.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  releaseResult(tab.run);
+  const startedAt = performance.now();
+  patchTab(tabId, { run: { kind: "running", startedAt, rows: 0 } });
+  cancelRequested.delete(tabId);
+  const conn = state.conns.find((c) => c.id === tab.connId);
+  if (conn && conn.status !== "on") patchConn(conn.id, { status: "connecting" });
+  // 表标签的浏览 SQL 是自动生成的，不记历史
+  const record = (r: Omit<HistoryInput, "connId" | "sql">) => {
+    if (!tab.table) recordHistory({ connId: tab.connId, sql, ...r });
+  };
+  try {
+    const summary = await fn();
+    patchConn(tab.connId, { status: "on", connected: true });
+    patchTab(tabId, { run: { kind: "done", summary } });
+    record({
+      status: "ok",
+      elapsedMs: summary.elapsedMs,
+      rows: summary.returnsRows ? summary.rows : undefined,
+      affected: summary.affected ?? undefined,
+    });
+  } catch (e) {
+    const error = toAppError(e);
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    // 被取消：PostgreSQL 57014，MySQL 1317（Query execution was interrupted）
+    if (error.kind === "db" && (error.code === "57014" || error.code === "1317") && cancelRequested.has(tabId)) {
+      patchTab(tabId, { run: { kind: "cancelled", elapsedMs } });
+      record({ status: "cancel", elapsedMs });
+    } else {
+      patchTab(tabId, (t) => ({ run: { kind: "error", error, sql: t.table ? t.table.sql : sql, offset, elapsedMs } }));
+      record({ status: "err", elapsedMs, error: historyErrorText(error) });
+    }
+    // 连接级错误（不是 SQL 或输入错误）时把侧边栏状态标成失败
+    if (isConnectionFailure(error)) {
+      patchConn(tab.connId, { status: "error", connected: false, error });
+    } else {
+      patchConn(tab.connId, { status: "on", connected: true });
+    }
+  } finally {
+    cancelRequested.delete(tabId);
+  }
+}
+
+function releaseResult(run: RunState) {
+  const id = run.kind === "done" ? run.summary.resultId : run.kind === "running" ? run.resultId : undefined;
+  if (id) void api.closeResult(id);
+}
+
+/** 历史里保存的错误原文（不随界面语言变化） */
+function historyErrorText(e: AppError): string {
+  if (e.kind === "db") return `ERROR ${e.code}: ${e.message}`;
+  return "message" in e && e.message ? e.message : e.kind;
+}
+
+/** 记一条查询历史：设置里关掉了、或排除了生产库时不记 */
+export function recordHistory(input: HistoryInput) {
+  const g = getGeneral();
+  const conn = state.conns.find((c) => c.id === input.connId);
+  if (!g.history || !conn || (g.historySkipProd && conn.env === "prod") || !input.sql.trim()) return;
+  void api
+    .historyAdd(input)
+    .then(() => set((s) => ({ history: { ...s.history, rev: s.history.rev + 1 } })))
+    .catch(() => {});
+}

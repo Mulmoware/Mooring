@@ -1,0 +1,327 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/jetbrains-mono";
+@import "@fontsource/maple-mono/400.css";
+@import "@fontsource/maple-mono/400-italic.css";
+@import "@fontsource/maple-mono/500.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * 两套主题来自设计稿：纸白（亮色）与暖夜（暗色）。
+ * 变量名与设计稿里的 t.xxx 一一对应，方便对照。
+ */
+:root {
+  --bg: #f3efe6;
+  --side: #ece6da;
+  --surf: #faf7f0;
+  --bd: #dcd4c4;
+  --tx: #3b3631;
+  --mu: #6b6458;
+  --sel: #e2dacb;
+  --cur: #f1ebdd; /* 编辑器当前行 */
+  --line: #e7e0d2; /* 细分隔线 */
+  --gutter: #8f877a;
+  --ac: #4e7757;
+  --on-ac: #ffffff;
+  --ac-soft: #dce6d4;
+  --ac-text: #3d6346;
+  --prod: #b5533c;
+  --ok: #3e9b5a;
+  --busy: #d19a2a;
+  --prod-soft: #f1ddd3;
+  --warn: #b7832f;
+  --warn-soft: #f2e5cc;
+  --warn-text: #7e5a1e;
+  --kw: #3d6a88;
+  --kw-soft: #dce7ee;
+  --st: #5b7637;
+  --nu: #9c4f2b;
+  --fn: #7a4c88;
+  --cm: #6f685c;
+  --zebra: #f5f0e6;
+  --nul: #857d70;
+  /* 表数据编辑：已修改的格、待删除的行、新增的行、有未提交修改时的底栏 */
+  --mod: #f5e9c8;
+  --del: #f3ddd5;
+  --add: #e0ead6;
+  --bar: #f1e7cf;
+  --shadow: rgba(60, 50, 35, 0.16);
+  --scroll: rgba(140, 128, 108, 0.35);
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #2a2926;
+  --side: #24231f;
+  --surf: #2f2e2a;
+  --bd: #3c3a35;
+  --tx: #ddd5c6;
+  --mu: #a39b8c;
+  --sel: #393731;
+  --cur: #35332e;
+  --line: #34322d;
+  --gutter: #77705f;
+  --ac: #a7c080;
+  --on-ac: #22211e;
+  --ac-soft: #3a4232;
+  --ac-text: #b9cf94;
+  --prod: #e08a6e;
+  --ok: #8cc98a;
+  --busy: #e6c07b;
+  --prod-soft: #4a322b;
+  --warn: #dbbc7f;
+  --warn-soft: #463c2a;
+  --warn-text: #e6c98f;
+  --kw: #7fbbb3;
+  --kw-soft: #2f4442;
+  --st: #a7c080;
+  --nu: #e69875;
+  --fn: #d699b6;
+  --cm: #968e7e;
+  --zebra: #2c2b28;
+  --nul: #8c8576;
+  --mod: #463e27;
+  --del: #47302a;
+  --add: #33402b;
+  --bar: #3a3527;
+  --shadow: rgba(0, 0, 0, 0.45);
+  --scroll: rgba(140, 128, 108, 0.35);
+  color-scheme: dark;
+}
+
+
+/*
+ * 毛玻璃（定稿）：标题栏、侧边栏、状态栏半透明，透出系统 vibrancy（macOS）/ mica（Windows 11）；
+ * 编辑区和结果区保持实心。没有 .glass 时（关闭透明效果、Windows 10）退回实心版。
+ * 桌面模糊由系统窗口效果完成，CSS 只负责着色。
+ */
+:root {
+  --chrome-bg: var(--side);
+  --chrome-line: var(--bd);
+  --dlg-bg: var(--surf);
+  --dlg-side: var(--side);
+  --menu-bg: var(--surf);
+  --scrim: rgba(60, 50, 35, 0.18);
+  --dlg-blur: none;
+  --app-bg: var(--bg);
+}
+.dark {
+  --scrim: rgba(10, 10, 8, 0.35);
+}
+.glass {
+  /* 着色不透明度来自设置里的“侧栏不透明度”（--chrome-alpha） */
+  --chrome-bg: rgb(236 230 218 / var(--chrome-alpha, 0.66));
+  --chrome-line: rgba(60, 50, 35, 0.1);
+  --dlg-bg: rgba(250, 247, 240, 0.86);
+  --dlg-side: rgba(236, 230, 218, 0.55);
+  --menu-bg: rgba(250, 247, 240, 0.8);
+  --dlg-blur: blur(30px) saturate(1.3);
+  --app-bg: transparent;
+}
+.glass.dark {
+  --chrome-bg: rgb(36 35 31 / calc(var(--chrome-alpha, 0.66) - 0.04));
+  --chrome-line: rgba(255, 255, 255, 0.08);
+  --dlg-bg: rgba(47, 46, 42, 0.86);
+  --dlg-side: rgba(36, 35, 31, 0.5);
+  --menu-bg: rgba(47, 46, 42, 0.8);
+}
+
+/* 强调色（设置 · 外观）：鼠尾草绿为默认，其余三种覆盖 --ac 系列；环境色不受影响 */
+:root[data-accent="mist"] {
+  --ac: #3d6a88;
+  --ac-soft: #dce7ee;
+  --ac-text: #2f5670;
+}
+:root[data-accent="ochre"] {
+  --ac: #9c4f2b;
+  --ac-soft: #f3e0d4;
+  --ac-text: #7e3f22;
+}
+:root[data-accent="plum"] {
+  --ac: #7a4c88;
+  --ac-soft: #ebdff0;
+  --ac-text: #633d6f;
+}
+:root.dark[data-accent="mist"] {
+  --ac: #7fbbb3;
+  --ac-soft: #2f4442;
+  --ac-text: #9ccdc6;
+}
+:root.dark[data-accent="ochre"] {
+  --ac: #e69875;
+  --ac-soft: #46332a;
+  --ac-text: #efb498;
+}
+:root.dark[data-accent="plum"] {
+  --ac: #d699b6;
+  --ac-soft: #43323c;
+  --ac-text: #e3b6cb;
+}
+
+/*
+ * 界面用系统字体（设计稿定稿）：macOS 为 SF Pro + 苹方，Windows 为 Segoe UI + 微软雅黑。
+ * 中文字体随界面语言切换：简体 / 英文用 SC，繁体用 TC（字形不同）。
+ */
+:root {
+  --font-cjk: "PingFang SC";
+  --font-cjk-win: "Microsoft YaHei UI";
+}
+:root:lang(zh-TW) {
+  --font-cjk: "PingFang TC";
+  --font-cjk-win: "Microsoft JhengHei UI";
+}
+
+/* shadcn/ui 语义变量映射到设计稿配色 */
+:root,
+.dark {
+  --background: var(--bg);
+  --foreground: var(--tx);
+  --card: var(--surf);
+  --card-foreground: var(--tx);
+  --popover: var(--surf);
+  --popover-foreground: var(--tx);
+  --primary: var(--ac);
+  --primary-foreground: var(--on-ac);
+  --secondary: var(--side);
+  --secondary-foreground: var(--tx);
+  --muted: var(--side);
+  --muted-foreground: var(--mu);
+  --accent: var(--sel);
+  --accent-foreground: var(--tx);
+  --destructive: var(--prod);
+  --border: var(--bd);
+  --input: var(--bd);
+  --ring: var(--ac);
+  --radius: 8px;
+}
+
+@theme inline {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", var(--font-cjk), "Segoe UI Variable Text", "Segoe UI",
+    var(--font-cjk-win), sans-serif;
+  --font-mono: var(--mono-family, "JetBrains Mono Variable"), var(--font-cjk), var(--font-cjk-win), ui-monospace, monospace;
+
+  --color-bg: var(--bg);
+  --color-side: var(--side);
+  --color-surf: var(--surf);
+  --color-bd: var(--bd);
+  --color-tx: var(--tx);
+  --color-mu: var(--mu);
+  --color-sel: var(--sel);
+  --color-cur: var(--cur);
+  --color-line: var(--line);
+  --color-gutter: var(--gutter);
+  --color-ac: var(--ac);
+  --color-on-ac: var(--on-ac);
+  --color-ac-soft: var(--ac-soft);
+  --color-ac-text: var(--ac-text);
+  --color-prod: var(--prod);
+  --color-prod-soft: var(--prod-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-warn-text: var(--warn-text);
+  --color-kw: var(--kw);
+  --color-kw-soft: var(--kw-soft);
+  --color-st: var(--st);
+  --color-nu: var(--nu);
+  --color-fn: var(--fn);
+  --color-cm: var(--cm);
+  --color-zebra: var(--zebra);
+  --color-mod: var(--mod);
+  --color-del: var(--del);
+  --color-add: var(--add);
+  --color-bar: var(--bar);
+  --color-nul: var(--nul);
+  --color-chrome: var(--chrome-bg);
+  --color-chrome-line: var(--chrome-line);
+  --color-dlg: var(--dlg-bg);
+  --color-dlg-side: var(--dlg-side);
+  --color-menu: var(--menu-bg);
+  --color-scrim: var(--scrim);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --radius-sm: 6px;
+  --radius-md: 7px;
+  --radius-lg: 8px;
+  --radius-xl: 14px;
+}
+
+@layer base {
+  * {
+    border-color: var(--bd);
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll) transparent;
+  }
+  html.glass,
+  html.glass body {
+    background: transparent;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+  body {
+    background: var(--app-bg);
+    color: var(--tx);
+    font-family: var(--font-sans);
+    font-size: var(--ui-size, 13px);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: default;
+  }
+  input,
+  textarea,
+  select {
+    user-select: text;
+  }
+  /* 等宽文字里的数字等宽，列对齐 */
+  .font-mono,
+  .cm-editor {
+    font-variant-numeric: tabular-nums;
+  }
+  button {
+    cursor: default;
+  }
+}
+
+@keyframes mooring-slide {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 40px 0;
+  }
+}
+
+/* 侧栏「连接中」状态点 */
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}

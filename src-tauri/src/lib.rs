@@ -1,0 +1,117 @@
+mod commands;
+mod config;
+mod ddl;
+mod design;
+mod edit;
+mod error;
+mod export;
+#[cfg(target_os = "macos")]
+mod glass;
+mod history;
+mod mem;
+#[cfg(target_os = "macos")]
+mod menu;
+mod mysql;
+mod pg;
+mod pg_meta;
+mod redis_kv;
+mod results;
+mod secret;
+
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_config_dir()?;
+            // 早期版本的数据在 app.mooring 目录里，第一次启动时复制过来
+            if let Err(e) = config::migrate_legacy(&dir) {
+                eprintln!("migrate legacy config: {e:?}");
+            }
+            let configs = config::ConfigStore::load(dir)?;
+            let history = history::HistoryStore::load(app.path().app_data_dir()?)?;
+            app.manage(commands::AppState::new(configs, history));
+            #[cfg(target_os = "macos")]
+            menu::install(app.handle())?;
+            #[cfg(target_os = "macos")]
+            if let Some(w) = app.get_webview_window("main") {
+                refresh_glass(&w.as_ref().window());
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 系统可能在激活状态、外观变化时重建 vibrancy 图层，着色层会回来
+            #[cfg(target_os = "macos")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Focused(_) | tauri::WindowEvent::ThemeChanged(_) | tauri::WindowEvent::Resized(_)
+            ) {
+                refresh_glass(window);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (window, event);
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_connections,
+            commands::list_groups,
+            commands::add_group,
+            commands::remove_group,
+            commands::move_connection,
+            commands::test_connection,
+            commands::save_connection,
+            commands::delete_connection,
+            commands::connect,
+            commands::disconnect,
+            commands::run_query,
+            commands::cancel_query,
+            commands::fetch_rows,
+            commands::fetch_row,
+            commands::list_databases,
+            commands::list_schemas,
+            commands::list_tables,
+            commands::table_structure,
+            commands::browse_table,
+            commands::count_rows,
+            commands::estimate_rows,
+            commands::close_result,
+            commands::redis_overview,
+            commands::redis_scan,
+            commands::redis_read,
+            commands::redis_command,
+            commands::redis_edit,
+            commands::save_text_file,
+            commands::history_add,
+            commands::history_list,
+            commands::history_set_saved,
+            commands::history_delete,
+            commands::history_clear,
+            commands::edit_preview,
+            commands::edit_apply,
+            commands::app_memory,
+            commands::export_preview,
+            commands::export_run,
+            commands::export_cancel,
+            commands::export_pick_path,
+            commands::reveal_path,
+            commands::clipboard_write,
+            commands::table_design,
+            commands::ddl_apply,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running mooring");
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_glass(w: &tauri::Window) {
+    let win = w.clone();
+    let _ = w.run_on_main_thread(move || {
+        if let Ok(ns) = win.ns_window() {
+            let log = glass::strip_tint(ns);
+            if std::env::var_os("MOORING_GLASS_DEBUG").is_some() {
+                eprintln!("[glass] {}", log.join(" | "));
+            }
+        }
+    });
+}

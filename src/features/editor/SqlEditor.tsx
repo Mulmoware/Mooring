@@ -1,0 +1,193 @@
+import { useEffect, useRef } from "react";
+import { EditorState, RangeSet, StateEffect, StateField, type Extension } from "@codemirror/state";
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  GutterMarker,
+  gutter,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+  drawSelection,
+} from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { HighlightStyle, syntaxHighlighting, bracketMatching } from "@codemirror/language";
+import { PostgreSQL, sql } from "@codemirror/lang-sql";
+import { tags as t } from "@lezer/highlight";
+
+// 颜色全部引用 CSS 变量，切换纸白 / 暖夜时无需重建编辑器。
+const theme = EditorView.theme({
+  "&": { backgroundColor: "var(--surf)", color: "var(--tx)", height: "100%", fontSize: "var(--code-size, 13.5px)" },
+  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "23px", padding: "10px 0" },
+  ".cm-content": { caretColor: "var(--ac)", padding: 0 },
+  ".cm-cursor, .cm-dropCursor": { borderLeft: "2px solid var(--ac)" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-gutters": { backgroundColor: "var(--surf)", color: "var(--gutter)", border: "none" },
+  ".cm-lineNumbers .cm-gutterElement": { minWidth: "34px", paddingRight: "14px", textAlign: "right" },
+  ".cm-activeLine": { backgroundColor: "var(--cur)" },
+  ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--mu)" },
+  ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": { backgroundColor: "var(--sel) !important" },
+  ".cm-matchingBracket": { backgroundColor: "var(--ac-soft)", outline: "none" },
+  ".cm-error-mark": { textDecoration: "underline wavy var(--prod)", textUnderlineOffset: "3px" },
+  ".cm-error-line": { backgroundColor: "var(--prod-soft)" },
+  ".cm-error-gutter": { width: "20px" },
+  ".cm-error-dot": { color: "var(--prod)", fontSize: "11px", display: "flex", justifyContent: "center" },
+});
+
+const highlight = HighlightStyle.define([
+  { tag: [t.keyword, t.operatorKeyword, t.bool, t.null, t.typeName], color: "var(--kw)" },
+  { tag: [t.string, t.special(t.string)], color: "var(--st)" },
+  { tag: t.number, color: "var(--nu)" },
+  { tag: [t.standard(t.name), t.function(t.variableName)], color: "var(--fn)" },
+  { tag: [t.comment, t.lineComment, t.blockComment], color: "var(--cm)", fontStyle: "italic" },
+]);
+
+// ---- 报错位置：红色波浪线 + 行背景 + 行首红点 ----
+export const setErrorRange = StateEffect.define<{ from: number; to: number } | null>();
+
+class ErrorDot extends GutterMarker {
+  toDOM() {
+    const el = document.createElement("span");
+    el.className = "cm-error-dot";
+    el.textContent = "●";
+    return el;
+  }
+}
+
+const errorField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setErrorRange)) {
+        if (!e.value) return Decoration.none;
+        const { from, to } = e.value;
+        const line = tr.state.doc.lineAt(from);
+        return Decoration.set([
+          Decoration.line({ class: "cm-error-line" }).range(line.from),
+          Decoration.mark({ class: "cm-error-mark" }).range(from, Math.max(to, from + 1)),
+        ]);
+      }
+    }
+    // 用户一改文本就清掉错误标记
+    return tr.docChanged ? Decoration.none : deco;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+const errorGutter = gutter({
+  class: "cm-error-gutter",
+  markers: (view) => {
+    const deco = view.state.field(errorField);
+    const out: { from: number; marker: GutterMarker }[] = [];
+    deco.between(0, view.state.doc.length, (from, _to, d) => {
+      if (d.spec.class === "cm-error-line") out.push({ from, marker: new ErrorDot() });
+    });
+    return RangeSet.of(out.map((o) => o.marker.range(o.from)));
+  },
+  initialSpacer: () => new ErrorDot(),
+});
+
+export interface EditorHandle {
+  view: EditorView;
+}
+
+interface Props {
+  tabId: string;
+  initialDoc: string;
+  onChange: (doc: string) => void;
+  onCursor: (line: number, col: number) => void;
+  onRun: (sql: string, offset: number) => void;
+  onCancel: () => void;
+  errorRange: { from: number; to: number } | null;
+  handleRef?: React.RefObject<EditorHandle | null>;
+}
+
+/** 每个标签保留各自的 EditorState（撤销历史、光标），切换标签时换回去。 */
+const states = new Map<string, EditorState>();
+
+export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCancel, errorRange, handleRef }: Props) {
+  const host = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const cb = useRef({ onChange, onCursor, onRun, onCancel });
+  cb.current = { onChange, onCursor, onRun, onCancel };
+
+  useEffect(() => {
+    const runKey = (view: EditorView) => {
+      const sel = view.state.selection.main;
+      // 有选中文本时只运行选中部分
+      const text = sel.empty ? view.state.doc.toString() : view.state.sliceDoc(sel.from, sel.to);
+      cb.current.onRun(text, sel.empty ? 0 : sel.from);
+      return true;
+    };
+    const extensions: Extension[] = [
+      errorField,
+      errorGutter,
+      lineNumbers(),
+      highlightActiveLine(),
+      highlightActiveLineGutter(),
+      history(),
+      drawSelection(),
+      bracketMatching(),
+      sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
+      syntaxHighlighting(highlight),
+      theme,
+      keymap.of([
+        { key: "Mod-Enter", run: runKey, preventDefault: true },
+        { key: "Mod-.", run: () => (cb.current.onCancel(), true), preventDefault: true },
+        indentWithTab,
+        ...defaultKeymap,
+        ...historyKeymap,
+      ]),
+      EditorView.updateListener.of((u) => {
+        if (u.docChanged) cb.current.onChange(u.state.doc.toString());
+        if (u.docChanged || u.selectionSet) {
+          const head = u.state.selection.main.head;
+          const line = u.state.doc.lineAt(head);
+          cb.current.onCursor(line.number, head - line.from + 1);
+        }
+      }),
+    ];
+    const state = states.get(tabId) ?? EditorState.create({ doc: initialDoc, extensions });
+    const view = new EditorView({ state, parent: host.current! });
+    viewRef.current = view;
+    if (handleRef) handleRef.current = { view };
+    view.focus();
+    return () => {
+      states.set(tabId, view.state);
+      view.destroy();
+      viewRef.current = null;
+    };
+    // initialDoc 只在首次创建时使用
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabId]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const len = view.state.doc.length;
+    const range = errorRange && errorRange.from <= len ? { from: errorRange.from, to: Math.min(errorRange.to, len) } : null;
+    view.dispatch({ effects: setErrorRange.of(range) });
+  }, [errorRange, tabId]);
+
+  return <div ref={host} className="h-full min-h-0 overflow-hidden" />;
+}
+
+export function forgetEditorState(tabId: string) {
+  states.delete(tabId);
+}
+
+/**
+ * 把文本插到标签编辑器的光标处（替换选中部分），返回新的全文。
+ * 编辑器这时没有挂载（历史页盖住了它），改的是保存下来的状态，下次挂载时生效。
+ * 标签还没有过编辑器状态时返回 null，由调用方直接改标签的 sql。
+ */
+export function insertIntoEditor(tabId: string, text: string): string | null {
+  const st = states.get(tabId);
+  if (!st) return null;
+  const { from, to } = st.selection.main;
+  const tr = st.update({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true });
+  states.set(tabId, tr.state);
+  return tr.state.doc.toString();
+}

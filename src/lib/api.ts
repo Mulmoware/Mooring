@@ -1,0 +1,124 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  AppError,
+  BrowseRequest,
+  Cell,
+  ConnectionConfig,
+  ConnectionInfo,
+  ApplyResult,
+  DatabaseList,
+  EditStatement,
+  Filter,
+  HistoryEntry,
+  HistoryFilter,
+  HistoryInput,
+  HistoryPage,
+  QueryEvent,
+  QuerySummary,
+  RedisEdit,
+  RedisKeyDetail,
+  RedisOverview,
+  ScanPage,
+  SchemaInfo,
+  TableInfo,
+  TableEdit,
+  TableStructure,
+  AppMemory,
+  ExportEvent,
+  ExportPreview,
+  ExportResult,
+  ExportSource,
+  ExportSpec,
+  TableDesign,
+} from "./types";
+
+/** null：连接配置里的默认库 */
+type Db = string | null;
+
+function channel(onEvent: (e: QueryEvent) => void) {
+  const ch = new Channel<QueryEvent>();
+  ch.onmessage = onEvent;
+  return ch;
+}
+
+export interface ConnectionInput {
+  config: ConnectionConfig;
+  /** undefined：沿用钥匙串里的密码；""：清除密码 */
+  password?: string;
+}
+
+export function toAppError(e: unknown): AppError {
+  if (e && typeof e === "object" && "kind" in e) return e as AppError;
+  return { kind: "client", message: String(e) };
+}
+
+export const api = {
+  listConnections: () => invoke<ConnectionInfo[]>("list_connections"),
+  listGroups: () => invoke<string[]>("list_groups"),
+  addGroup: (name: string) => invoke<string[]>("add_group", { name }),
+  removeGroup: (name: string) => invoke<string[]>("remove_group", { name }),
+  moveConnection: (id: string, group: string) => invoke<string[]>("move_connection", { id, group }),
+  testConnection: (input: ConnectionInput) =>
+    invoke<{ elapsedMs: number; serverVersion: string }>("test_connection", { input }),
+  saveConnection: (input: ConnectionInput) => invoke<ConnectionConfig>("save_connection", { input }),
+  deleteConnection: (id: string) => invoke<void>("delete_connection", { id }),
+  connect: (id: string) => invoke<{ serverVersion: string }>("connect", { id }),
+  disconnect: (id: string) => invoke<void>("disconnect", { id }),
+  runQuery: (connId: string, database: Db, sql: string, onEvent: (e: QueryEvent) => void) =>
+    invoke<QuerySummary>("run_query", { connId, database, sql, onEvent: channel(onEvent) }),
+  cancelQuery: (connId: string, database: Db) => invoke<void>("cancel_query", { connId, database }),
+  listDatabases: (connId: string) => invoke<DatabaseList>("list_databases", { connId }),
+  listSchemas: (connId: string, database: Db) => invoke<SchemaInfo[]>("list_schemas", { connId, database }),
+  listTables: (connId: string, database: Db, schema: string) =>
+    invoke<TableInfo[]>("list_tables", { connId, database, schema }),
+  tableStructure: (connId: string, database: Db, schema: string, table: string) =>
+    invoke<TableStructure>("table_structure", { connId, database, schema, table }),
+  browseTable: (connId: string, database: Db, request: BrowseRequest, onEvent: (e: QueryEvent) => void) =>
+    invoke<{ summary: QuerySummary; sql: string }>("browse_table", { connId, database, request, onEvent: channel(onEvent) }),
+  countRows: (connId: string, database: Db, schema: string, table: string, filters: Filter[]) =>
+    invoke<number>("count_rows", { connId, database, schema, table, filters }),
+  estimateRows: (connId: string, database: Db, schema: string, table: string, filters: Filter[]) =>
+    invoke<number | null>("estimate_rows", { connId, database, schema, table, filters }),
+  fetchRow: (resultId: string, index: number) => invoke<Cell[]>("fetch_row", { resultId, index }),
+  /** 弹出保存对话框写文本文件；取消时返回 null */
+  saveTextFile: (fileName: string, content: string) => invoke<string | null>("save_text_file", { fileName, content }),
+  fetchRows: (resultId: string, offset: number, limit: number) =>
+    invoke<Cell[][]>("fetch_rows", { resultId, offset, limit }),
+  closeResult: (resultId: string) => invoke<void>("close_result", { resultId }),
+  // Redis：db 为库号字符串，null 用连接里的默认库
+  redisOverview: (connId: string) => invoke<RedisOverview>("redis_overview", { connId }),
+  redisScan: (connId: string, db: Db, cursor: string, pattern: string, count: number, kind: string | null) =>
+    invoke<ScanPage>("redis_scan", { connId, db, cursor, pattern, count, kind }),
+  redisRead: (connId: string, db: Db, key: string) => invoke<RedisKeyDetail>("redis_read", { connId, db, key }),
+  redisCommand: (connId: string, db: Db, line: string) => invoke<string>("redis_command", { connId, db, line }),
+  redisEdit: (connId: string, db: Db, edit: RedisEdit) => invoke<void>("redis_edit", { connId, db, edit }),
+  historyAdd: (input: HistoryInput) => invoke<HistoryEntry | null>("history_add", { input }),
+  historyList: (query: { q: string; status: HistoryFilter; connId: string | null }) =>
+    invoke<HistoryPage>("history_list", { query }),
+  historySetSaved: (id: string, saved: boolean) => invoke<void>("history_set_saved", { id, saved }),
+  historyDelete: (id: string) => invoke<void>("history_delete", { id }),
+  historyClear: () => invoke<void>("history_clear"),
+  /** 整个应用的内存：主进程加 WebView 进程 */
+  appMemory: () => invoke<AppMemory>("app_memory"),
+  editPreview: (connId: string, database: Db, edit: TableEdit) =>
+    invoke<EditStatement[]>("edit_preview", { connId, database, edit }),
+  editApply: (connId: string, database: Db, edit: TableEdit) => invoke<ApplyResult>("edit_apply", { connId, database, edit }),
+  exportPreview: (source: ExportSource, spec: ExportSpec) => invoke<ExportPreview>("export_preview", { source, spec }),
+  /** path 为 null 时复制到剪贴板 */
+  exportRun: (source: ExportSource, spec: ExportSpec, path: string | null, onEvent: (e: ExportEvent) => void) => {
+    const ch = new Channel<ExportEvent>();
+    ch.onmessage = onEvent;
+    return invoke<ExportResult>("export_run", { source, spec, path, onEvent: ch });
+  },
+  exportCancel: (jobId: string) => invoke<void>("export_cancel", { jobId }),
+  /** 保存对话框，默认在「下载」文件夹；取消时返回 null */
+  exportPickPath: (fileName: string, ext: string) => invoke<string | null>("export_pick_path", { fileName, ext }),
+  revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+  /** 表设计器：table 为 null 时是新建表 */
+  tableDesign: (connId: string, database: Db, schema: string, table: string | null) =>
+    invoke<TableDesign>("table_design", { connId, database, schema, table }),
+  /** 执行 DDL：PG 一个事务，MySQL 逐条（失败时停在那一条） */
+  ddlApply: (connId: string, database: Db, statements: string[]) => invoke<ApplyResult>("ddl_apply", { connId, database, statements }),
+  /** 由后端写剪贴板：异步拿到数据后 WebView 自己写会被拒绝 */
+  clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
+};

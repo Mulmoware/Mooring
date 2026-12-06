@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs><clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath></defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#F3EFE6"/>
+  <rect x="104" y="104" width="816" height="816" rx="181" fill="none" stroke="#DCD4C4" stroke-width="8"/>
+  <!-- Mooring：系船柱，缆绳从柱后穿过、在柱前绕一圈后引出。macOS 图标规格：1024 画布、824 圆角方块 -->
+  <!-- 缆绳在柱子后面的一段 -->
+  <path d="M180 520 C 290 470, 360 500, 420 490" fill="none" stroke="#B5533C" stroke-width="38" stroke-linecap="round" clip-path="url(#sq)"/>
+  <!-- 系船柱 -->
+  <rect x="412" y="372" width="200" height="290" fill="#4E7757"/>
+  <rect x="330" y="300" width="364" height="96" rx="44" fill="#4E7757"/>
+  <path d="M340 662 a36 36 0 0 1 36 -36 h272 a36 36 0 0 1 36 36 v50 h-344z" fill="#4E7757"/>
+  <!-- 缆绳在柱子前面绕过，从右边引出 -->
+  <path d="M404 470 Q512 540 620 480 C 700 440, 770 540, 844 520" fill="none" stroke="#B5533C" stroke-width="38" stroke-linecap="round"/>
+</svg>

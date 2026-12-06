@@ -1,0 +1,733 @@
+import { useCallback, useEffect, useState } from "react";
+import { CanvasGrid, DEFAULT_VALUE, type GridEdit } from "@/grid/CanvasGrid";
+import { useLocale, useT, type T } from "@/i18n";
+import { api, toAppError } from "@/lib/api";
+import { formatInt, qualifiedName } from "@/lib/format";
+import { quoteIdent } from "@/lib/engine";
+import type { AppError, Cell, Column, EditStatement, Filter, FilterOp, TableStructure } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { ErrorCard } from "@/features/results/ResultPanel";
+import { actions, engineOf, useStore, type Tab, type TableTab } from "@/store";
+import { CopyButton } from "./StructureViews";
+import { setSelectedRows } from "@/features/export/model";
+import { buildEdit, clearPending, editInfo, isDirty, newRowValues, updatePending, usePending, type Pending } from "./edits";
+import { CellMenu, EditBar, SqlPreview, Toast, shownValue, summaryText, useToast, type Failure, type MenuItem } from "./EditParts";
+
+const OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "contains", "isnull", "notnull"];
+const SYMBOL: Record<FilterOp, string> = {
+  eq: "=", ne: "<>", gt: ">", ge: ">=", lt: "<", le: "<=", contains: "", isnull: "IS NULL", notnull: "IS NOT NULL",
+};
+const PAGE_SIZES = [100, 500, 1000];
+const BTN = "h-7 shrink-0 rounded-[7px] border border-bd bg-transparent px-2.5 text-xs whitespace-nowrap text-tx hover:bg-sel/60";
+const SELECT = "h-7 rounded-md border border-bd bg-surf px-1.5 text-xs text-tx outline-none focus:border-ac";
+
+const needsValue = (op: FilterOp) => op !== "isnull" && op !== "notnull";
+
+function chipLabel(f: Filter, t: T) {
+  if (f.op === "contains") return t("filter.chip.contains", { col: f.column, v: `'${f.value}'` });
+  if (!needsValue(f.op)) return `${f.column} ${SYMBOL[f.op]}`;
+  return `${f.column} ${SYMBOL[f.op]} '${f.value}'`;
+}
+
+/** WHERE 子句（从实际执行的 SQL 里截出来，和后端拼的完全一致） */
+function whereOf(sql: string) {
+  const m = / WHERE (.*?)(?: ORDER BY | LIMIT )/.exec(sql);
+  return m ? `WHERE ${m[1]}` : null;
+}
+
+function FilterForm({ columns, onAdd, onCancel }: { columns: string[]; onAdd: (f: Filter) => void; onCancel: () => void }) {
+  const t = useT();
+  const [column, setColumn] = useState(columns[0] ?? "");
+  const [op, setOp] = useState<FilterOp>("eq");
+  const [value, setValue] = useState("");
+  const submit = () => {
+    if (!column) return;
+    onAdd({ column, op, value: needsValue(op) ? value : "" });
+  };
+  return (
+    <form
+      className="flex items-center gap-1.5 rounded-[14px] border border-ac bg-surf py-0.5 pr-1 pl-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
+      onKeyDown={(e) => e.key === "Escape" && onCancel()}
+    >
+      <select aria-label={t("filter.column")} value={column} onChange={(e) => setColumn(e.target.value)} className={cn(SELECT, "font-mono")}>
+        {columns.map((c) => (
+          <option key={c} value={c}>
+            {c}
+          </option>
+        ))}
+      </select>
+      <select aria-label={t("filter.op")} value={op} onChange={(e) => setOp(e.target.value as FilterOp)} className={SELECT}>
+        {OPS.map((o) => (
+          <option key={o} value={o}>
+            {SYMBOL[o] && needsValue(o) ? `${SYMBOL[o]}  ` : ""}
+            {t(`filter.op.${o}`)}
+          </option>
+        ))}
+      </select>
+      {needsValue(op) && (
+        <input
+          autoFocus
+          aria-label={t("filter.value")}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          className="h-7 w-40 rounded-md border border-bd bg-surf px-2 font-mono text-xs text-tx outline-none focus:border-ac"
+        />
+      )}
+      <button type="submit" className="h-6 rounded-xl bg-ac px-2.5 text-xs font-semibold text-on-ac">
+        {t("filter.apply")}
+      </button>
+      <button type="button" onClick={onCancel} className="h-6 rounded-xl px-2 text-xs text-mu hover:bg-sel/60">
+        {t("filter.cancel")}
+      </button>
+    </form>
+  );
+}
+
+function FilterBar({
+  tab,
+  tt,
+  columns,
+  locked,
+  hint,
+  onAddRow,
+}: {
+  tab: Tab;
+  tt: TableTab;
+  columns: string[];
+  locked: boolean;
+  hint: boolean;
+  onAddRow?: () => void;
+}) {
+  const t = useT();
+  const [adding, setAdding] = useState(false);
+  const where = whereOf(tt.sql);
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-bd px-4 py-2">
+      <span className="text-xs text-mu">{t("filter.label")}</span>
+      {tt.filters.map((f, i) => (
+        <span key={i} className="flex h-7 items-center gap-1.5 rounded-[14px] bg-ac-soft pr-1 pl-2.5 font-mono text-xs text-ac-text">
+          {chipLabel(f, t)}
+          <button
+            type="button"
+            aria-label={t("filter.remove")}
+            disabled={locked}
+            title={locked ? t("edit.locked") : undefined}
+            onClick={() => void actions.browse(tab.id, { filters: tt.filters.filter((_, j) => j !== i) })}
+            className="flex size-[22px] items-center justify-center rounded-full text-ac-text hover:bg-ac/15"
+          >
+            ×
+          </button>
+        </span>
+      ))}
+      {adding ? (
+        <FilterForm
+          columns={columns}
+          onCancel={() => setAdding(false)}
+          onAdd={(f) => {
+            setAdding(false);
+            void actions.browse(tab.id, { filters: [...tt.filters, f] });
+          }}
+        />
+      ) : (
+        <button
+          type="button"
+          disabled={columns.length === 0 || locked}
+          title={locked ? t("edit.locked") : undefined}
+          onClick={() => setAdding(true)}
+          className="h-7 rounded-[14px] border border-dashed border-bd bg-transparent px-2.5 text-xs text-mu hover:text-tx"
+        >
+          {t("filter.add")}
+        </button>
+      )}
+      <div className="flex-1" />
+      {hint && <span className="shrink-0 text-xs text-mu">{t("edit.hint")}</span>}
+      {onAddRow && (
+        <button type="button" onClick={onAddRow} className={BTN}>
+          {t("edit.addRow")}
+        </button>
+      )}
+      <span className="max-w-[460px] truncate font-mono text-xs text-mu" title={where ?? undefined}>
+        {where ?? t("filter.none")}
+      </span>
+      <button
+        type="button"
+        disabled={!tt.sql}
+        onClick={() => actions.openSqlTab(tab.connId, tt.sql + ";")}
+        className={BTN}
+      >
+        {t("filter.openInQuery")}
+      </button>
+    </div>
+  );
+}
+
+function sqlLiteral(v: Cell, col: Column) {
+  if (v === null) return "NULL";
+  if (col.kind === "number" && /^-?\d+(\.\d+)?$/.test(v)) return v;
+  if (col.kind === "bool") return v === "t" || v === "true" || v === "1" ? "TRUE" : "FALSE";
+  return `'${v.replace(/'/g, "''")}'`;
+}
+
+function jsonValue(v: Cell, col: Column): unknown {
+  if (v === null) return null;
+  if (col.kind === "number" && /^-?\d+(\.\d+)?$/.test(v) && Number.isSafeInteger(Math.trunc(Number(v)))) return Number(v);
+  if (col.kind === "bool") return v === "t" || v === "true" || v === "1";
+  if (col.kind === "json") {
+    try {
+      return JSON.parse(v);
+    } catch {
+      return v;
+    }
+  }
+  return v;
+}
+
+function RowDetail({
+  tab,
+  tt,
+  resultId,
+  columns,
+  row,
+  st,
+}: {
+  tab: Tab;
+  tt: TableTab;
+  resultId: string;
+  columns: Column[];
+  row: number;
+  st: TableStructure | null;
+}) {
+  const t = useT();
+  const [values, setValues] = useState<Cell[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setValues(null);
+    api.fetchRow(resultId, row).then((v) => alive && setValues(v)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [resultId, row]);
+
+  const pkCols = st?.columns.filter((c) => c.pk).map((c) => c.name) ?? [];
+  const idCol = pkCols.length === 1 ? columns.findIndex((c) => c.name === pkCols[0]) : -1;
+  const fkOf = (name: string) => st?.references.find((f) => f.fromColumns.length === 1 && f.fromColumns[0] === name);
+
+  const asJson = values
+    ? JSON.stringify(Object.fromEntries(columns.map((c, i) => [c.name, jsonValue(values[i], c)])), null, 2)
+    : "";
+  const asInsert = values
+    ? `INSERT INTO ${qualifiedName(tt.schema, tt.name, engineOf(tab.connId))} (${columns.map((c) => quoteIdent(engineOf(tab.connId), c.name)).join(", ")})\nVALUES (${columns
+        .map((c, i) => sqlLiteral(values[i], c))
+        .join(", ")});`
+    : "";
+
+  return (
+    <aside className="flex w-[320px] shrink-0 flex-col border-l border-bd bg-side">
+      <div className="flex items-center gap-2 border-b border-bd px-3.5 py-3">
+        <b className="font-semibold">{t("detail.title")}</b>
+        {idCol >= 0 && values && (
+          <span className="truncate font-mono text-mu">
+            {columns[idCol].name} = {values[idCol] ?? "NULL"}
+          </span>
+        )}
+        <div className="flex-1" />
+        <button
+          type="button"
+          aria-label={t("detail.close")}
+          onClick={() => actions.setDetailRow(tab.id, null)}
+          className="flex size-[26px] items-center justify-center rounded-md text-[15px] text-mu hover:bg-sel/60"
+        >
+          ×
+        </button>
+      </div>
+      <div className="flex flex-1 flex-col gap-2.5 overflow-auto px-3.5 py-2.5 select-text">
+        {values &&
+          columns.map((c, i) => {
+            const v = values[i];
+            const def = st?.columns.find((x) => x.name === c.name);
+            const fk = fkOf(c.name);
+            const typeText = def?.pk
+              ? `${def.typeName} · ${t("detail.pk")}`
+              : fk
+                ? `${def?.typeName ?? c.typeName} · ${t("detail.fkTo", { target: `${fk.toTable}.${fk.toColumns[0]}` })}`
+                : (def?.typeName ?? c.typeName);
+            let shown = v ?? "NULL";
+            if (v !== null && c.kind === "json") {
+              try {
+                shown = JSON.stringify(JSON.parse(v), null, 2);
+              } catch {
+                /* 原样显示 */
+              }
+            }
+            return (
+              <div key={c.name} className="flex flex-col gap-[3px]">
+                <span className="flex gap-1.5 text-[11.5px] text-mu">
+                  <span className="font-mono">{c.name}</span>
+                  <span>{typeText}</span>
+                </span>
+                <span
+                  className={cn(
+                    "font-mono text-[12.5px] break-all whitespace-pre-wrap",
+                    v === null ? "text-nul italic" : c.kind === "number" ? "text-nu" : c.kind === "json" ? "text-st" : "text-tx",
+                  )}
+                >
+                  {shown}
+                </span>
+                {fk && v !== null && (
+                  <button
+                    type="button"
+                    className="self-start text-xs text-kw hover:underline"
+                    onClick={() =>
+                      actions.openTableTab(tab.connId, tt.database, fk.toSchema, fk.toTable, "data", [
+                        { column: fk.toColumns[0], op: "eq", value: v },
+                      ])
+                    }
+                  >
+                    {t("detail.openRef", { table: fk.toTable })}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+      </div>
+      <div className="flex gap-2 border-t border-bd px-3.5 py-2.5">
+        <CopyButton className={cn(BTN, "h-[30px] flex-1 text-[13px]")} text={asJson} label={t("detail.copyJson")} />
+        <CopyButton className={cn(BTN, "h-[30px] flex-1 text-[13px]")} text={asInsert} label={t("detail.copyInsert")} />
+      </div>
+    </aside>
+  );
+}
+
+function Footer({ tab, tt, rows }: { tab: Tab; tt: TableTab; rows: number | null }) {
+  const t = useT();
+  const locale = useLocale();
+  const [counting, setCounting] = useState(false);
+  const busy = tab.run.kind === "running";
+  const from = tt.page * tt.pageSize;
+  const total = tt.exact ?? tt.estimate;
+  const pages = total === null ? null : Math.max(1, Math.ceil(total / tt.pageSize));
+  const hasNext = rows !== null && rows >= tt.pageSize;
+  const fmt = (n: number) => formatInt(n, locale);
+  let text = "";
+  if (rows !== null) {
+    text = rows === 0 ? t("page.empty") : t("page.range", { from: fmt(from + 1), to: fmt(from + rows) });
+    if (tt.exact !== null) text += t("page.exact", { n: fmt(tt.exact) });
+    else if (tt.estimate !== null) text += t("page.estimate", { n: fmt(tt.estimate) });
+  }
+  return (
+    <div className="flex h-10 shrink-0 items-center gap-2.5 border-t border-bd bg-side px-4 text-xs text-mu">
+      <span>{text}</span>
+      {tt.exact === null && (
+        <button
+          type="button"
+          disabled={counting}
+          onClick={async () => {
+            setCounting(true);
+            await actions.countExact(tab.id);
+            setCounting(false);
+          }}
+          className="h-6 rounded-md border border-bd bg-transparent px-2 text-xs text-tx hover:bg-sel/60"
+        >
+          {counting ? t("tree.loading") : t("page.count")}
+        </button>
+      )}
+      <div className="flex-1" />
+      <span>{t("page.size")}</span>
+      <select
+        aria-label={t("page.sizeLabel")}
+        value={tt.pageSize}
+        disabled={busy}
+        onChange={(e) => void actions.browse(tab.id, { pageSize: Number(e.target.value), page: 0 })}
+        className="h-[26px] rounded-md border border-bd bg-surf px-1 text-xs text-tx"
+      >
+        {PAGE_SIZES.map((n) => (
+          <option key={n} value={n}>
+            {n}
+          </option>
+        ))}
+      </select>
+      <button
+        type="button"
+        aria-label={t("page.prev")}
+        disabled={busy || tt.page === 0}
+        onClick={() => void actions.browse(tab.id, { page: tt.page - 1 })}
+        className="h-[26px] w-7 rounded-md border border-bd bg-transparent text-tx disabled:text-mu disabled:opacity-50"
+      >
+        ‹
+      </button>
+      <span className="font-mono">
+        {tt.page + 1}
+        {pages !== null ? ` / ${fmt(Math.max(pages, tt.page + 1))}` : ""}
+      </span>
+      <button
+        type="button"
+        aria-label={t("page.next")}
+        disabled={busy || !hasNext}
+        onClick={() => void actions.browse(tab.id, { page: tt.page + 1 })}
+        className="h-[26px] w-7 rounded-md border border-bd bg-transparent text-tx disabled:text-mu disabled:opacity-50"
+      >
+        ›
+      </button>
+    </div>
+  );
+}
+
+/** 某行当前的值（已有行叠加未提交的修改；新增行直接取） */
+async function rowValues(p: Pending, rowCount: number, row: number): Promise<Cell[]> {
+  if (row >= rowCount) return p.added[row - rowCount];
+  const orig = await api.fetchRow(p.resultId, row);
+  const edits = p.cells[row] ?? {};
+  return orig.map((v, i) => (i in edits ? edits[i] : v));
+}
+
+type MenuAt = { row: number; col: number; x: number; y: number; value: Cell | undefined };
+
+export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStructure | null }) {
+  const t = useT();
+  const run = tab.run;
+  const readOnly = useStore((s) => !!s.conns.find((c) => c.id === tab.connId)?.readOnly);
+  const info = editInfo(readOnly, st);
+  const resultId = run.kind === "done" ? run.summary.resultId : "";
+  const pending = usePending(tab.id, resultId);
+  const dirty = isDirty(pending);
+  const [toast, say] = useToast();
+  const [menu, setMenu] = useState<MenuAt | null>(null);
+  const [reveal, setReveal] = useState<{ row: number; seq: number } | undefined>();
+  const [editAt, setEditAt] = useState<{ row: number; col: number; seq: number } | undefined>();
+  const [showSql, setShowSql] = useState(true);
+  const [stmts, setStmts] = useState<EditStatement[] | null>(null);
+  const [previewError, setPreviewError] = useState<AppError | null>(null);
+  const [failure, setFailure] = useState<Failure | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const columnNames = st?.columns.map((c) => c.name) ?? (run.kind === "done" ? run.summary.columns.map((c) => c.name) : []);
+  const columns = run.kind === "done" ? run.summary.columns : [];
+  const rowCount = run.kind === "done" ? run.summary.rows : 0;
+  const keyCols = info.editable ? info.key.map((k) => columns.findIndex((c) => c.name === k)).filter((i) => i >= 0) : [];
+  const up = (fn: (p: Pending) => Omit<Pending, "rev" | "resultId">) => {
+    setFailure(null);
+    updatePending(tab.id, resultId, fn);
+  };
+
+  const onSort = (column: string) => {
+    if (dirty) return say(t("edit.locked"));
+    // 同一列：升序 → 降序 → 取消
+    if (tt.sortColumn !== column) void actions.browse(tab.id, { sortColumn: column, sortDesc: false, page: 0 });
+    else if (!tt.sortDesc) void actions.browse(tab.id, { sortDesc: true, page: 0 });
+    else void actions.browse(tab.id, { sortColumn: null, sortDesc: false, page: 0 });
+  };
+
+  // ---- 修改 ----
+  const isDeleted = (row: number) => row < rowCount && !!pending.deleted[row];
+  const canEdit = (row: number, col: number) =>
+    info.editable && !isDeleted(row) && (row >= rowCount || !keyCols.includes(col));
+  /** 设一格的值；已有行改回原值时去掉这条修改 */
+  const setCell = (row: number, col: number, v: Cell, original?: Cell) => {
+    up((p) => {
+      if (row >= rowCount) {
+        const added = p.added.map((r, i) => (i === row - rowCount ? r.map((x, j) => (j === col ? v : x)) : r));
+        return { ...p, added };
+      }
+      const rowEdits = { ...(p.cells[row] ?? {}) };
+      if (original !== undefined && v === original) delete rowEdits[col];
+      else rowEdits[col] = v;
+      const cells = { ...p.cells, [row]: rowEdits };
+      if (!Object.keys(rowEdits).length) delete cells[row];
+      return { ...p, cells };
+    });
+  };
+  const undoCell = (row: number, col: number) =>
+    up((p) => {
+      const rowEdits = { ...(p.cells[row] ?? {}) };
+      delete rowEdits[col];
+      const cells = { ...p.cells, [row]: rowEdits };
+      if (!Object.keys(rowEdits).length) delete cells[row];
+      return { ...p, cells };
+    });
+  const toggleDelete = (row: number) => {
+    if (!info.editable) return;
+    up((p) => {
+      if (row >= rowCount) return { ...p, added: p.added.filter((_, i) => i !== row - rowCount) };
+      const deleted = { ...p.deleted };
+      if (deleted[row]) delete deleted[row];
+      else deleted[row] = true;
+      return { ...p, deleted };
+    });
+  };
+  const addRow = useCallback(
+    (values?: Cell[]) => {
+      if (!st || !resultId) return;
+      const row = values ?? newRowValues(columns, st.columns);
+      updatePending(tab.id, resultId, (p) => ({ ...p, added: [...p.added, row] }));
+      setReveal((r) => ({ row: rowCount + pending.added.length, seq: (r?.seq ?? 0) + 1 }));
+    },
+    [st, resultId, columns, tab.id, rowCount, pending.added.length],
+  );
+  const duplicate = async (row: number) => {
+    if (!info.editable || isDeleted(row)) return;
+    const vals = await rowValues(pending, rowCount, row);
+    const defaults = st ? newRowValues(columns, st.columns) : [];
+    // 键列有默认值（自增）时用默认值，避免主键冲突
+    addRow(vals.map((v, i) => (keyCols.includes(i) && defaults[i] === DEFAULT_VALUE ? DEFAULT_VALUE : v)));
+  };
+
+  const discard = () => {
+    clearPending(tab.id);
+    setFailure(null);
+  };
+
+  const submit = async () => {
+    if (!st || !info.editable || submitting || !dirty) return;
+    setSubmitting(true);
+    setFailure(null);
+    try {
+      const edit = await buildEdit(pending, columns, st, info.key);
+      const r = await api.editApply(tab.connId, tt.database, edit);
+      if (r.status === "ok") {
+        const summary = summaryText(pending, t);
+        clearPending(tab.id);
+        say(t("edit.applied", { summary }));
+        void actions.browse(tab.id);
+      } else {
+        setFailure({ index: r.index, error: r.error });
+        setShowSql(true);
+      }
+    } catch (e) {
+      setFailure({ index: -1, error: toAppError(e) });
+      setShowSql(true);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // ⌘S 提交
+  const submitRef = useCallback(() => void submit(), [submit]);
+  useEffect(() => {
+    if (!dirty) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        submitRef();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dirty, submitRef]);
+
+  // 预览：和提交时用同一份语句，由后端生成
+  useEffect(() => {
+    setStmts(null);
+    setPreviewError(null);
+    if (!dirty || !showSql || !st || !info.editable) return;
+    let live = true;
+    buildEdit(pending, columns, st, info.key)
+      .then((e) => api.editPreview(tab.connId, tt.database, e))
+      .then(
+        (s) => live && setStmts(s),
+        (e) => live && setPreviewError(toAppError(e)),
+      );
+    return () => {
+      live = false;
+    };
+    // pending.rev 变化即内容变化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending.rev, showSql, dirty, st, info.editable]);
+
+  const gridEdit: GridEdit | undefined =
+    info.editable && run.kind === "done"
+      ? {
+          rev: pending.rev,
+          added: pending.added,
+          value: (row, col) => {
+            const r = pending.cells[row];
+            return r && col in r ? r[col] : undefined;
+          },
+          deleted: isDeleted,
+          canEdit,
+          full: (row, col) => api.fetchRow(resultId, row).then((r) => r[col] ?? null),
+          commit: (row, col, text, original) => setCell(row, col, text, original),
+          toggleDelete,
+          keyCols,
+          labels: {
+            empty: t("edit.empty"),
+            unfilled: t("edit.unfilled"),
+            newRow: t("edit.newRow"),
+            deleteRow: t("edit.deleteRow"),
+            undoDelete: t("edit.undoDelete"),
+          },
+          onKey: (e, row, col) => {
+            const mod = e.metaKey || e.ctrlKey;
+            if (!mod) return false;
+            if (e.key === "0" && canEdit(row, col)) return setCell(row, col, null), true;
+            if (e.key.toLowerCase() === "z" && !e.shiftKey && row < rowCount && pending.cells[row] && col in pending.cells[row])
+              return undoCell(row, col), true;
+            if (e.key.toLowerCase() === "d") return void duplicate(row), true;
+            if (e.key === "Backspace") return toggleDelete(row), true;
+            return false;
+          },
+          reveal,
+          editAt,
+        }
+      : undefined;
+
+  // ---- 右键菜单 ----
+  const menuItems = (m: MenuAt): MenuItem[] => {
+    const col = columns[m.col];
+    const isNew = m.row >= rowCount;
+    const del = isDeleted(m.row);
+    const editableCell = canEdit(m.row, m.col);
+    const def = st?.columns.find((c) => c.name === col.name);
+    const hasEdit = !isNew && !!pending.cells[m.row] && m.col in pending.cells[m.row];
+    const shown = shownValue(m.value, col.kind === "number");
+    const filterBy = (exclude: boolean) => {
+      const v = m.value ?? null;
+      const f: Filter =
+        v === null ? { column: col.name, op: exclude ? "notnull" : "isnull", value: "" } : { column: col.name, op: exclude ? "ne" : "eq", value: v };
+      void actions.browse(tab.id, { filters: [...tt.filters, f], page: 0 });
+    };
+    const copyRow = async (asJson: boolean) => {
+      const vals = await rowValues(pending, rowCount, m.row);
+      const engine = engineOf(tab.connId);
+      const text = asJson
+        ? JSON.stringify(Object.fromEntries(columns.map((c, i) => [c.name, vals[i] === DEFAULT_VALUE ? null : jsonValue(vals[i], c)])), null, 2)
+        : `INSERT INTO ${qualifiedName(tt.schema, tt.name, engine)} (${columns.map((c) => quoteIdent(engine, c.name)).join(", ")})\nVALUES (${columns
+            .map((c, i) => (vals[i] === DEFAULT_VALUE ? "DEFAULT" : sqlLiteral(vals[i], c)))
+            .join(", ")});`;
+      await api.clipboardWrite(text);
+      say(asJson ? t("edit.copiedJson") : t("edit.copiedInsert"));
+    };
+    return [
+      {
+        label: t("edit.menu.edit"),
+        keys: "Enter",
+        disabled: !editableCell,
+        act: () => setEditAt((a) => ({ row: m.row, col: m.col, seq: (a?.seq ?? 0) + 1 })),
+      },
+      { label: t("edit.menu.null"), keys: "⌘0", disabled: !editableCell || !!def?.notNull, act: () => setCell(m.row, m.col, null) },
+      { label: t("edit.menu.default"), disabled: !editableCell, act: () => setCell(m.row, m.col, DEFAULT_VALUE) },
+      { label: t("edit.menu.empty"), disabled: !editableCell, act: () => setCell(m.row, m.col, "") },
+      { label: t("edit.menu.undo"), keys: "⌘Z", disabled: !hasEdit, act: () => undoCell(m.row, m.col) },
+      { sep: true },
+      {
+        label: t("edit.menu.copy"),
+        keys: "⌘C",
+        disabled: m.value === undefined,
+        act: async () => {
+          // 表格里的长文本是截断过的，复制完整值
+          const v = (await rowValues(pending, rowCount, m.row))[m.col];
+          await api.clipboardWrite(v === null ? "NULL" : v === DEFAULT_VALUE ? "DEFAULT" : (v ?? ""));
+          say(t("edit.copied", { v: shown }));
+        },
+      },
+      { label: t("edit.menu.copyInsert"), act: () => void copyRow(false) },
+      { label: t("edit.menu.copyJson"), act: () => void copyRow(true) },
+      { sep: true },
+      { label: t("edit.menu.only", { col: col.name }), disabled: dirty || isNew, act: () => filterBy(false) },
+      { label: t("edit.menu.exclude"), disabled: dirty || isNew, act: () => filterBy(true) },
+      ...(info.editable
+        ? ([
+            { sep: true },
+            { label: t("edit.menu.dup"), keys: "⌘D", disabled: del, act: () => void duplicate(m.row) },
+            { label: del ? t("edit.menu.undoDelete") : t("edit.menu.delete"), keys: "⌘⌫", danger: !del, act: () => toggleDelete(m.row) },
+          ] as MenuItem[])
+        : []),
+    ];
+  };
+  const menuTitle = (m: MenuAt) => {
+    const col = columns[m.col];
+    const rowLabel = m.row >= rowCount ? t("edit.newRowN", { n: m.row - rowCount + 1 }) : t("edit.rowN", { n: tt.page * tt.pageSize + m.row + 1 });
+    return t("edit.menu.title", { col: col.name, row: rowLabel, value: shownValue(m.value, col.kind === "number") });
+  };
+
+  let body: React.ReactNode;
+  if (run.kind === "done") {
+    body = (
+      <CanvasGrid
+        resultId={run.summary.resultId}
+        columns={run.summary.columns}
+        rowCount={run.summary.rows}
+        sort={tt.sortColumn ? { column: tt.sortColumn, desc: tt.sortDesc } : null}
+        onSort={onSort}
+        onSelectRow={(r) => actions.setDetailRow(tab.id, r)}
+        onSelectRows={(r) => setSelectedRows(tab.id, run.summary.resultId, r)}
+        onCellMenu={(row, col, x, y, value) => setMenu({ row, col, x, y, value })}
+        edit={gridEdit}
+      />
+    );
+  } else if (run.kind === "error") {
+    body = (
+      <div className="overflow-auto px-[18px] py-4">
+        <ErrorCard error={run.error} sql={run.sql} offset={0} elapsedMs={run.elapsedMs} t={t} />
+      </div>
+    );
+  } else if (run.kind === "running") {
+    body = (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 text-mu">
+        <span>{run.rows ? t("result.streaming", { n: run.rows }) : t("result.running")}</span>
+        <button
+          type="button"
+          onClick={() => void actions.cancel(tab.id)}
+          className="h-[30px] rounded-lg border border-prod bg-transparent px-3.5 text-prod"
+        >
+          {t("toolbar.cancel")}
+        </button>
+      </div>
+    );
+  } else if (run.kind === "cancelled") {
+    body = (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-mu">
+        <div className="text-[15px] font-semibold text-tx">{t("result.cancelled")}</div>
+        <button type="button" onClick={() => void actions.browse(tab.id)} className={BTN}>
+          {t("result.rerun")}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <FilterBar
+        tab={tab}
+        tt={tt}
+        columns={columnNames}
+        locked={dirty}
+        hint={info.editable && run.kind === "done"}
+        onAddRow={info.editable && run.kind === "done" ? () => addRow() : undefined}
+      />
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">{body}</div>
+        {run.kind === "done" && tt.detailRow !== null && tt.detailRow < run.summary.rows && (
+          <RowDetail
+            tab={tab}
+            tt={tt}
+            resultId={run.summary.resultId}
+            columns={run.summary.columns}
+            row={tt.detailRow}
+            st={st}
+          />
+        )}
+      </div>
+      {dirty && showSql && <SqlPreview stmts={stmts} failure={failure} error={previewError} />}
+      {dirty ? (
+        <EditBar
+          pending={pending}
+          showSql={showSql}
+          submitting={submitting}
+          onToggleSql={() => setShowSql((v) => !v)}
+          onDiscard={discard}
+          onSubmit={() => void submit()}
+        />
+      ) : (
+        <Footer tab={tab} tt={tt} rows={run.kind === "done" ? run.summary.rows : null} />
+      )}
+      <Toast msg={toast} />
+      {menu && run.kind === "done" && menu.col < columns.length && (
+        <CellMenu x={menu.x} y={menu.y} title={menuTitle(menu)} items={menuItems(menu)} onClose={() => setMenu(null)} />
+      )}
+    </div>
+  );
+}
