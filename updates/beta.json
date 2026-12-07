@@ -1,0 +1,14 @@
+{
+  "version": "0.1.1",
+  "notes": "{\"zh-Hans\": [[\"new\", \"支持 MongoDB：文档浏览和编辑、聚合管道（逐步预览，可导出 Java / Node.js 代码）、索引使用情况、结构分析\"], [\"new\", \"生产和预发布环境的写操作会二次确认，可以在设置里或每个连接上关闭\"], [\"new\", \"自动更新：在「设置 → 关于」里检查、下载，由你决定何时重启\"], [\"new\", \"侧边栏可以拖动调宽，筛选框也能搜库、表和集合\"], [\"new\", \"状态栏可以查看最近 10 分钟的内存曲线\"], [\"improved\", \"表格在普通屏幕和 Retina 屏幕上都更清晰\"], [\"improved\", \"新建连接不再预填用户名和数据库\"]], \"zh-Hant\": [[\"new\", \"支援 MongoDB：文件瀏覽和編輯、聚合管線（逐步預覽，可匯出 Java / Node.js 程式碼）、索引使用情況、結構分析\"], [\"new\", \"正式和預發佈環境的寫入操作會二次確認，可以在設定裡或每個連線上關閉\"], [\"new\", \"自動更新：在「設定 → 關於」裡檢查、下載，由你決定何時重新啟動\"], [\"new\", \"側邊欄可以拖動調寬，篩選框也能搜尋資料庫、資料表和集合\"], [\"new\", \"狀態列可以查看最近 10 分鐘的記憶體曲線\"], [\"improved\", \"表格在一般螢幕和 Retina 螢幕上都更清晰\"], [\"improved\", \"新增連線不再預填使用者名稱和資料庫\"]], \"en\": [[\"new\", \"MongoDB: browse and edit documents, aggregation pipelines with per-stage previews and Java / Node.js export, index usage and schema analysis\"], [\"new\", \"Writes on production and pre-release connections ask for confirmation (can be turned off in Settings or per connection)\"], [\"new\", \"Automatic updates: check and download in Settings → About, restart when you choose\"], [\"new\", \"Resizable sidebar; the filter also matches databases, tables and collections\"], [\"new\", \"Memory history for the last 10 minutes in the status bar\"], [\"improved\", \"Sharper grid on both standard and Retina displays\"], [\"improved\", \"New connections no longer prefill the user name and database\"]]}",
+  "pub_date": "2026-12-07T05:03:34Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1g0OEFINjlSQkRhNEtpZEpnMWloMWhhWEV3RmpRMytURms0ZTByWlhPRG5FdjRpL1pCSVhvbmNXcnZ6WGxmUFVPR0FMNUp1ZmpTMStwZ0pCWFlWYkFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE5Nzg1CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4xLjEKVTg4ckcvVUtYUmR6ZmQxUW9tQ1dKd1lRR2E3L2NYQ2tYN3l4WU5SdUsyZlAxNWg5MnFiMFg2OXd0Z0trRWFyN3JnY1Y4bXFYUGE3T0J1SUZXekJIREE9PQo=",
+      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.1.1/Mooring_0.1.1_aarch64.app.tar.gz"
+    }
+  },
+  "mooring": {
+    "size": 9346927
+  }
+}

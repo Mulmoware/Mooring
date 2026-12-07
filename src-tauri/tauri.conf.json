@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mooring",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.mulmoware.mooring",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -52,6 +52,15 @@
     "macOS": {
       "signingIdentity": "Developer ID Application: MULMOWARE PTE. LTD. (YPHK6N6VP7)",
       "hardenedRuntime": true
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEREQ0VFNzZCMDUxMERDMjAKUldRZzNCQUZhK2ZPM2NSZEo1ZzduWVBOV0lTNjNIQnVCY0gvbWMrY2k4Qis0ZE8za3NaWUdJdCsK",
+      "endpoints": [
+        "https://github.com/Mulmoware/Mooring/releases/latest/download/latest.json"
+      ]
     }
   }
 }

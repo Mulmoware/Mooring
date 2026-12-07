@@ -1,5 +1,5 @@
 //! macOS 应用菜单：在默认菜单的应用名子菜单里加「Settings…」(⌘,)，位置和系统惯例一致；
-//! View 菜单里加「Query History」(⌘Y)。
+//! 「Check for Updates…」放在 About 下面；View 菜单里加「Query History」(⌘Y)。
 //! 菜单文字和系统自带的菜单项一样跟随系统语言（不跟应用内语言），所以这里用英文。
 
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
@@ -10,6 +10,8 @@ const SETTINGS_ID: &str = "settings";
 pub const OPEN_SETTINGS_EVENT: &str = "open-settings";
 const HISTORY_ID: &str = "history";
 pub const TOGGLE_HISTORY_EVENT: &str = "toggle-history";
+const UPDATE_ID: &str = "check-update";
+pub const CHECK_UPDATE_EVENT: &str = "check-update";
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::default(app)?;
@@ -23,10 +25,12 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                 p.set_text(text.replace("mooring", "Mooring"))?;
             }
         }
-        // 默认顺序是：About / 分隔线 / Services …；Settings 放在 About 下面，自成一组
+        // 默认顺序是：About / 分隔线 / Services …；检查更新紧跟 About，Settings 放在下面，自成一组
+        let update = MenuItem::with_id(app, UPDATE_ID, "Check for Updates…", true, None::<&str>)?;
+        app_menu.insert(&update, 1)?;
         let item = MenuItem::with_id(app, SETTINGS_ID, "Settings…", true, Some("CmdOrCtrl+,"))?;
-        app_menu.insert(&item, 2)?;
-        app_menu.insert(&PredefinedMenuItem::separator(app)?, 3)?;
+        app_menu.insert(&item, 3)?;
+        app_menu.insert(&PredefinedMenuItem::separator(app)?, 4)?;
     }
     // 默认菜单的 View 子菜单只有「Enter Full Screen」，历史放在它前面
     for it in menu.items()? {
@@ -43,6 +47,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         let ev = match event.id().as_ref() {
             SETTINGS_ID => OPEN_SETTINGS_EVENT,
             HISTORY_ID => TOGGLE_HISTORY_EVENT,
+            UPDATE_ID => CHECK_UPDATE_EVENT,
             _ => return,
         };
         let _ = app.emit(ev, ());

@@ -40,6 +40,9 @@ import type {
   MongoSchema,
   MongoStats,
   MongoTopology,
+  AppInfo,
+  DownloadEvent,
+  UpdateInfo,
 } from "./types";
 
 /** null：连接配置里的默认库 */
@@ -154,4 +157,19 @@ export const api = {
     invoke<MongoIndex[]>("mongo_indexes", { connId, database, collection }),
   mongoSchema: (connId: string, database: string, collection: string, sample: number) =>
     invoke<MongoSchema>("mongo_schema", { connId, database, collection, sample }),
+  /** 有新版本时返回版本信息，已是最新时返回 null */
+  updateCheck: (channel: "stable" | "beta") => invoke<UpdateInfo | null>("update_check", { channel }),
+  /** 后台下载上次检查到的更新（会校验签名）；取消时以 "cancelled" 失败 */
+  updateDownload: (onEvent: (e: DownloadEvent) => void) => {
+    const ch = new Channel<DownloadEvent>();
+    ch.onmessage = onEvent;
+    return invoke<void>("update_download", { onEvent: ch });
+  },
+  updateCancel: () => invoke<void>("update_cancel"),
+  /** restart 为 false 时只替换应用，下次启动生效 */
+  updateInstall: (restart: boolean) => invoke<void>("update_install", { restart }),
+  appRestart: () => invoke<void>("app_restart"),
+  appInfo: () => invoke<AppInfo>("app_info"),
+  /** 用系统浏览器打开本仓库的页面（只允许 github.com/Mulmoware/Mooring 下的链接） */
+  openRepoUrl: (url: string) => invoke<void>("open_repo_url", { url }),
 };

@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
+import { useState } from "react";
+import { AboutPane } from "@/features/update/AboutPane";
+import { hasUpdate, useUpdate } from "@/features/update/update";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { LOCALES, localeName, setLocale, useLocale, useT, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -383,25 +384,11 @@ function GeneralPane() {
   );
 }
 
-function AboutPane() {
-  const t = useT();
-  const [version, setVersion] = useState("");
-  useEffect(() => {
-    getVersion().then(setVersion, () => {});
-  }, []);
-  return (
-    <div className="flex flex-col gap-2">
-      <h2 className={H2}>Mooring</h2>
-      {version && <span className="font-mono text-mu">{t("settings.version", { v: version })}</span>}
-      <span className="text-mu">{t("settings.aboutText")}</span>
-    </div>
-  );
-}
-
 export function SettingsDialog() {
   const t = useT();
   const open = useStore((s) => s.settings.open);
   const section = useStore((s) => s.settings.section);
+  const updateDot = hasUpdate(useUpdate().phase);
   return (
     <Dialog open={open} onOpenChange={(o) => !o && actions.closeSettings()}>
       <DialogContent
@@ -419,11 +406,12 @@ export function SettingsDialog() {
               onClick={() => actions.openSettings(s)}
               aria-current={s === section ? "page" : undefined}
               className={cn(
-                "rounded-[7px] px-2.5 py-[7px] text-left",
+                "flex items-center gap-1.5 rounded-[7px] px-2.5 py-[7px] text-left",
                 s === section ? "bg-sel font-semibold text-tx" : "text-mu hover:bg-sel/50",
               )}
             >
               {t(`settings.${s}`)}
+              {s === "about" && updateDot && <span aria-label={t("about.hasUpdate")} className="size-[7px] rounded-full bg-ac" />}
             </button>
           ))}
           <div className="flex-1" />

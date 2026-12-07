@@ -8,16 +8,26 @@ import { NewConnectionDialog } from "@/features/connections/NewConnectionDialog"
 import { SettingsDialog } from "@/features/settings/SettingsDialog";
 import { ExportDialog } from "@/features/export/ExportDialog";
 import { ConfirmWriteDialog } from "@/features/confirm/ConfirmWriteDialog";
+import { checkForUpdate, startAutoCheck } from "@/features/update/update";
 import { actions } from "@/store";
 
 const MAC = navigator.userAgent.includes("Mac");
 
 export default function App() {
-  // macOS 菜单：「Mooring → Settings…」和「View → Query History」
+  // macOS 菜单：「Mooring → Check for Updates… / Settings…」和「View → Query History」
   useEffect(() => {
-    const uns = [listen("open-settings", () => actions.openSettings()), listen("toggle-history", () => actions.toggleHistory())];
+    const uns = [
+      listen("open-settings", () => actions.openSettings()),
+      listen("toggle-history", () => actions.toggleHistory()),
+      listen("check-update", () => {
+        actions.openSettings("about");
+        void checkForUpdate(true);
+      }),
+    ];
     return () => uns.forEach((un) => void un.then((f) => f()));
   }, []);
+
+  useEffect(() => startAutoCheck(), []);
 
   useEffect(() => {
     void actions.loadConnections();

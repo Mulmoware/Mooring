@@ -1,6 +1,6 @@
 [package]
 name = "mooring"
-version = "0.1.0"
+version = "0.1.1"
 description = "Mooring database client"
 license = "Apache-2.0"
 repository = "https://github.com/Mulmoware/Mooring"
@@ -34,6 +34,7 @@ encoding_rs = "0.8"
 arboard = { version = "3", default-features = false }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 mongodb = "3.10"
+tauri-plugin-updater = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

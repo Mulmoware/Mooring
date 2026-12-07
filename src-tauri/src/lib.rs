@@ -18,6 +18,7 @@ mod mongo;
 mod redis_kv;
 mod results;
 mod secret;
+mod update;
 
 use tauri::Manager;
 
@@ -25,6 +26,8 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(update::Pending::default())
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             // 早期版本的数据在 app.mooring 目录里，第一次启动时复制过来
@@ -108,6 +111,13 @@ pub fn run() {
             commands::clipboard_write,
             commands::table_design,
             commands::ddl_apply,
+            update::update_check,
+            update::update_download,
+            update::update_cancel,
+            update::update_install,
+            update::app_info,
+            update::app_restart,
+            update::open_repo_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running mooring");

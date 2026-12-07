@@ -9,6 +9,7 @@ import { qualifiedName } from "@/lib/format";
 import { ENGINE_SHORT } from "@/lib/engine";
 import { actions, engineOf, getState, metaKey, useStore, type ConnState } from "@/store";
 import { ConnTree, Label, prefetchForFilter, treeHit, type TableMenuTarget } from "./ObjectTree";
+import { hasUpdate, useUpdate } from "@/features/update/update";
 
 const OPEN = "M6 9l6 6 6-6";
 const SHUT = "M9 6l6 6-6 6";
@@ -170,6 +171,8 @@ export function Sidebar() {
   const conns = useStore((s) => s.conns);
   const allGroups = useStore((s) => s.groups);
   const historyOpen = useStore((s) => s.history.open);
+  const upd = useUpdate().phase;
+  const updateDot = hasUpdate(upd) && "info" in upd && upd.info ? t("about.available", { v: upd.info.version }) : "";
   const activeConnId = useStore((s) => {
     const tab = s.tabs.find((t) => t.id === s.activeTabId);
     return tab && !tab.table && !tab.designer ? tab.connId : undefined;
@@ -479,6 +482,7 @@ export function Sidebar() {
             <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1" />
           </svg>
           {t("nav.settings")}
+          {updateDot && <span title={updateDot} aria-label={updateDot} className="size-1.5 rounded-full bg-ac" />}
           <span className="ml-auto font-mono text-[11px] text-mu">⌘,</span>
         </button>
         <button

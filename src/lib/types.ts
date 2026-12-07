@@ -514,3 +514,25 @@ export interface MongoSchema {
   sampled: number;
   fields: MongoSchemaField[];
 }
+
+/** 有新版本时 update_check 返回的信息 */
+export interface UpdateInfo {
+  version: string;
+  current: string;
+  notes: string | null;
+  /** 发布时间（毫秒） */
+  date: number | null;
+  /** 更新包大小（字节） */
+  size: number | null;
+}
+
+export type DownloadEvent = { kind: "progress"; got: number; total: number | null };
+
+/** 关于页的版本信息 */
+export interface AppInfo {
+  version: string;
+  /** 打包日期 YYYY.MM.DD */
+  built: string;
+  os: string;
+  arch: string;
+}
