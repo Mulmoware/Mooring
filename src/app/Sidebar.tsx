@@ -1,24 +1,85 @@
-import { useEffect, useMemo, useState } from "react";
-import { useT, type T } from "@/i18n";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { allTranslations, useT, type T } from "@/i18n";
 import { api, toAppError } from "@/lib/api";
 import { errorText } from "@/lib/errors";
-import { envLabel } from "@/lib/env";
+import { envShort } from "@/lib/env";
 import type { Env } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { qualifiedName } from "@/lib/format";
 import { ENGINE_SHORT } from "@/lib/engine";
-import { EngineIcon } from "@/components/EngineIcon";
 import { actions, engineOf, getState, metaKey, useStore, type ConnState } from "@/store";
-import { ConnTree, type TableMenuTarget } from "./ObjectTree";
+import { ConnTree, Label, prefetchForFilter, treeHit, type TableMenuTarget } from "./ObjectTree";
 
 const OPEN = "M6 9l6 6 6-6";
 const SHUT = "M9 6l6 6-6 6";
 const GROUP_ICON = "M3 7h6l2 2h10v10H3z";
 const SORTS = ["nav.sort.manual", "nav.sort.name", "nav.sort.recent"] as const;
 const DRAG_TYPE = "application/x-mooring-connection";
+/** 第一个连接没选分组时自动建的“默认”分组，名字随当时的界面语言 */
+const DEFAULT_GROUPS = new Set(allTranslations("group.default"));
 
 /** 最近使用顺序（本次运行期间） */
 const recent = new Map<string, number>();
+
+// 侧边栏宽度可以拖动调整，记在本机
+const WIDTH_KEY = "mooring.sidebar.width";
+const WIDTH_DEFAULT = 264;
+const WIDTH_MIN = 220;
+const WIDTH_MAX = 520;
+const clampWidth = (w: number) => Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, w)));
+function savedWidth() {
+  const w = Number(localStorage.getItem(WIDTH_KEY));
+  return Number.isFinite(w) && w > 0 ? clampWidth(w) : WIDTH_DEFAULT;
+}
+
+/** 右边缘的拖动条：拖动改宽度，双击恢复默认，键盘左右键也能调 */
+function ResizeHandle({ width, onWidth }: { width: number; onWidth: (w: number, save: boolean) => void }) {
+  const t = useT();
+  const drag = useRef<{ x: number; w: number } | null>(null);
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={t("nav.resize")}
+      aria-valuenow={width}
+      aria-valuemin={WIDTH_MIN}
+      aria-valuemax={WIDTH_MAX}
+      tabIndex={0}
+      title={t("nav.resizeHint")}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { x: e.clientX, w: width };
+        document.body.style.cursor = "col-resize";
+      }}
+      onPointerMove={(e) => {
+        if (drag.current) onWidth(clampWidth(drag.current.w + e.clientX - drag.current.x), false);
+      }}
+      onPointerUp={(e) => {
+        if (!drag.current) return;
+        onWidth(clampWidth(drag.current.w + e.clientX - drag.current.x), true);
+        drag.current = null;
+        document.body.style.cursor = "";
+      }}
+      onLostPointerCapture={() => {
+        drag.current = null;
+        document.body.style.cursor = "";
+      }}
+      onDoubleClick={() => onWidth(WIDTH_DEFAULT, true)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 40 : 10;
+        if (e.key === "ArrowLeft") onWidth(clampWidth(width - step), true);
+        else if (e.key === "ArrowRight") onWidth(clampWidth(width + step), true);
+        else return;
+        e.preventDefault();
+      }}
+      className="group absolute top-0 -right-[3px] bottom-0 z-10 w-[6px] cursor-col-resize outline-none"
+    >
+      <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-ac group-focus-visible:bg-ac group-active:bg-ac" />
+    </div>
+  );
+}
 let recentSeq = 0;
 
 function Chevron({ open, opacity = 1 }: { open: boolean; opacity?: number }) {
@@ -76,7 +137,24 @@ function EnvChip({ env, t }: { env: Env; t: T }) {
       : { background: "var(--warn-soft)", color: "var(--warn-text)" };
   return (
     <span className="shrink-0 rounded px-1.5 py-px text-[10.5px] font-semibold" style={style}>
-      {envLabel(env, t)}
+      {envShort(env, t)}
+    </span>
+  );
+}
+
+/**
+ * 连接名太长时截掉中间，保留开头和结尾：多个实例的名字常常只有结尾不同（…-replica-ap-southeast-1）。
+ * 放得下时完整显示；放不下时只有前半段出现省略号。
+ */
+function MidName({ name, className, q }: { name: string; className?: string; q?: string }) {
+  // 筛选时匹配的部分高亮，这时不做中间省略
+  if (q && name.toLowerCase().includes(q)) return <Label text={name} q={q} className={cn("truncate", className)} />;
+  const tail = name.length > 14 ? Math.min(10, Math.floor(name.length * 0.4)) : 0;
+  if (!tail) return <span className={cn("truncate", className)}>{name}</span>;
+  return (
+    <span className={cn("flex min-w-0", className)}>
+      <span className="truncate">{name.slice(0, -tail)}</span>
+      <span className="shrink-0 whitespace-pre">{name.slice(-tail)}</span>
     </span>
   );
 }
@@ -97,6 +175,12 @@ export function Sidebar() {
     return tab && !tab.table && !tab.designer ? tab.connId : undefined;
   });
   const expanded = useStore((s) => s.expanded);
+  const databases = useStore((s) => s.databases);
+  const schemas = useStore((s) => s.schemas);
+  const tables = useStore((s) => s.tables);
+  const mongoDbs = useStore((s) => s.mongoDbs);
+  const mongoColls = useStore((s) => s.mongoColls);
+  const [width, setWidth] = useState(savedWidth);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState(0);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -123,18 +207,27 @@ export function Sidebar() {
   }, [notice]);
 
   const q = filter.trim().toLowerCase();
+  // 筛选时取一下已连接的库里的表，没展开过的表也能搜到
+  useEffect(() => {
+    if (!q) return;
+    const id = setTimeout(() => void prefetchForFilter(), 200);
+    return () => clearTimeout(id);
+  }, [q]);
+  /** 连接名或地址匹配：照常显示；否则看库 / 表有没有匹配 */
+  const nameHit = (c: ConnState) => c.name.toLowerCase().includes(q) || c.host.toLowerCase().includes(q);
   const groups = useMemo(() => {
-    const list = conns.filter((c) => !q || c.name.toLowerCase().includes(q) || c.host.toLowerCase().includes(q));
+    const meta = { databases, schemas, tables, mongoDbs, mongoColls };
+    const list = conns.filter((c) => !q || nameHit(c) || treeHit(meta, c, q));
     if (sort === 1) list.sort((a, b) => a.name.localeCompare(b.name));
     if (sort === 2) list.sort((a, b) => (recent.get(b.id) ?? 0) - (recent.get(a.id) ?? 0));
     const names = [...allGroups];
     for (const c of conns) if (!names.includes(c.group)) names.push(c.group);
     // 筛选时隐藏没有匹配项的分组；不筛选时空分组也显示。
-    // 一个连接都没有时不列空分组（删完最后一个连接后会剩下“默认”），改为显示上面的引导
+    // 只有一种例外：一个连接都没有时不列“默认”分组（删完最后一个连接后会剩下它），用户自己建的分组照常显示
     return names
       .map((name) => [name, list.filter((c) => c.group === name)] as const)
-      .filter(([, items]) => (!q && conns.length > 0) || items.length > 0);
-  }, [conns, allGroups, q, sort]);
+      .filter(([name, items]) => (q ? items.length > 0 : conns.length > 0 || !DEFAULT_GROUPS.has(name)));
+  }, [conns, allGroups, q, sort, databases, schemas, tables, mongoDbs, mongoColls]);
 
   const open = (c: ConnState) => {
     recent.set(c.id, ++recentSeq);
@@ -187,7 +280,14 @@ export function Sidebar() {
   const rowBase = "flex min-h-7 w-full shrink-0 items-center gap-2 rounded-[7px] py-[5px] pr-2 text-left";
 
   return (
-    <nav className="flex w-[264px] shrink-0 flex-col border-r border-chrome-line bg-chrome">
+    <nav style={{ width }} className="relative flex shrink-0 flex-col border-r border-chrome-line bg-chrome">
+      <ResizeHandle
+        width={width}
+        onWidth={(w, save) => {
+          setWidth(w);
+          if (save) localStorage.setItem(WIDTH_KEY, String(w));
+        }}
+      />
       <div className="flex flex-col gap-2 border-b border-chrome-line px-2.5 pt-3 pb-2">
         <div className="flex gap-1.5">
           <button
@@ -221,6 +321,12 @@ export function Sidebar() {
             id="navFilter"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && filter) {
+                e.preventDefault();
+                setFilter("");
+              }
+            }}
             placeholder={t("nav.filter")}
             className="h-[30px] min-w-0 flex-1 rounded-lg border border-bd bg-surf px-2.5 text-tx outline-none placeholder:text-mu focus:border-ac"
           />
@@ -248,6 +354,7 @@ export function Sidebar() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKey(e)) return;
                 if (e.key === "Enter") commitGroup();
                 if (e.key === "Escape") setDraft(null);
               }}
@@ -258,7 +365,14 @@ export function Sidebar() {
           </div>
         )}
 
-        {conns.length === 0 && draft === null && (
+        {q && conns.length > 0 && groups.length === 0 && (
+          <div className="flex flex-col gap-1 px-2 py-6 text-center leading-relaxed">
+            <span className="text-tx">{t("nav.noMatch", { q: filter.trim() })}</span>
+            <span className="text-xs text-mu">{t("nav.noMatchHint")}</span>
+          </div>
+        )}
+
+        {conns.length === 0 && draft === null && groups.length === 0 && (
           <div className="px-2 py-6 text-center leading-relaxed text-mu">
             {t("nav.empty1")}
             <br />
@@ -300,7 +414,9 @@ export function Sidebar() {
                   const m = meta(c, t);
                   // Redis 没有对象树，点开后在右侧的键浏览面板里看
                   const hasTree = c.engine !== "redis";
-                  const treeOpen = hasTree && (expanded[metaKey(c.id)] ?? false);
+                  // 只是库 / 表匹配筛选词时，强制展开，只显示匹配的部分
+                  const treeQ = q && !nameHit(c) ? q : "";
+                  const treeOpen = hasTree && (!!treeQ || (expanded[metaKey(c.id)] ?? false));
                   return (
                     <div key={c.id} className="contents">
                     <button
@@ -311,7 +427,7 @@ export function Sidebar() {
                         e.dataTransfer.effectAllowed = "move";
                       }}
                       onDragEnd={() => setDropTarget(null)}
-                      title={c.status === "error" && c.error ? errorText(c.error, t) : `${c.user}@${c.host}:${c.port}/${c.database}`}
+                      title={c.status === "error" && c.error ? `${c.name}\n${errorText(c.error, t)}` : `${c.name}\n${c.user ? c.user + "@" : ""}${c.host}${c.srv || c.host.includes(",") ? "" : `:${c.port}`}${c.database ? "/" + c.database : ""}`}
                       onClick={() => open(c)}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -333,13 +449,12 @@ export function Sidebar() {
                         <Chevron open={treeOpen && c.status === "on"} opacity={!hasTree ? 0 : c.status === "on" ? 1 : 0.35} />
                       </span>
                       <StatusDot c={c} t={t} />
-                      <EngineIcon engine={c.engine ?? "postgres"} />
-                      <span className={cn("truncate", m.fg)}>{c.name}</span>
+                      <MidName name={c.name} className={m.fg} q={q} />
                       <EnvChip env={c.env} t={t} />
                       <span className={cn("ml-auto text-[11px] font-normal whitespace-nowrap", m.cls)}>{m.text}</span>
                     </button>
                     {treeOpen && (
-                      <ConnTree conn={c} onTableMenu={(target) =>
+                      <ConnTree conn={c} q={treeQ} onTableMenu={(target) =>
                         setMenu(target.table === null ? { kind: "schema", ...target } : { kind: "table", ...target, table: target.table })
                       } />
                     )}
@@ -353,8 +468,19 @@ export function Sidebar() {
 
       {notice && <div className="border-t border-chrome-line px-3.5 py-2 text-xs text-prod">{notice}</div>}
 
-      {/* 设置在 macOS 应用菜单里（Mooring → Settings…，⌘,），这里只留历史 */}
-      <div className="flex border-t border-chrome-line py-2 pr-2.5 pl-3.5">
+      <div className="flex gap-1.5 border-t border-chrome-line py-2 pr-2.5 pl-3.5">
+        <button
+          type="button"
+          onClick={() => actions.openSettings()}
+          className="flex h-7 flex-1 items-center gap-[7px] rounded-[7px] px-2 text-tx hover:bg-sel/60"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1" />
+          </svg>
+          {t("nav.settings")}
+          <span className="ml-auto font-mono text-[11px] text-mu">⌘,</span>
+        </button>
         <button
           type="button"
           aria-pressed={historyOpen}
@@ -456,6 +582,7 @@ export function Sidebar() {
           ) : (
             <>
               <MenuItem label={t("nav.menu.newQuery")} onClick={() => (actions.openQueryTab(menu.id, true), setMenu(null))} />
+              <MenuItem label={t("nav.menu.edit")} onClick={() => (actions.openEditDialog(menu.id), setMenu(null))} />
               <MenuItem label={t("nav.menu.refresh")} onClick={() => (actions.refreshTree(menu.id), setMenu(null))} />
               <MenuItem label={t("nav.menu.reconnect")} onClick={() => (void actions.connect(menu.id), setMenu(null))} />
               <MenuItem

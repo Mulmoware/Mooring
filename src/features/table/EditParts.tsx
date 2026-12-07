@@ -203,10 +203,10 @@ export function useToast(): [string, (msg: string) => void] {
   return [msg, say];
 }
 
-export function Toast({ msg }: { msg: string }) {
+export function Toast({ msg, bottom = 66 }: { msg: string; bottom?: number }) {
   if (!msg) return null;
   return (
-    <div role="status" className="absolute right-[18px] bottom-[66px] z-40 max-w-[420px] truncate rounded-[9px] bg-tx px-3.5 py-[9px] text-[12.5px] text-bg">
+    <div role="status" style={{ bottom }} className="absolute right-[18px] z-40 max-w-[420px] truncate rounded-[9px] bg-tx px-3.5 py-[9px] text-[12.5px] text-bg">
       {msg}
     </div>
   );

@@ -26,6 +26,7 @@ pub enum Engine {
     Postgres,
     Mysql,
     Redis,
+    Mongo,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +62,12 @@ pub struct ConnectionConfig {
     /// URI 里除 sslmode 外的其他参数，例如 application_name
     #[serde(default)]
     pub params: Vec<(String, String)>,
+    /// MongoDB：主机是 SRV 地址（mongodb+srv://，Atlas 常用），从 DNS 取节点列表，不用端口
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub srv: bool,
+    /// 写操作执行前二次确认；没设置过时按环境：生产、预发布确认（由界面判断）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_writes: Option<bool>,
 }
 
 impl ConnectionConfig {
@@ -71,8 +78,8 @@ impl ConnectionConfig {
         if self.host.trim().is_empty() {
             return Err(AppError::Invalid(Reason::HostRequired));
         }
-        // Redis 的用户名（ACL）可选
-        if self.engine != Engine::Redis && self.user.trim().is_empty() {
+        // Redis 的用户名（ACL）可选；MongoDB 可以不开认证
+        if !matches!(self.engine, Engine::Redis | Engine::Mongo) && self.user.trim().is_empty() {
             return Err(AppError::Invalid(Reason::UserRequired));
         }
         if self.max_rows == 0 {
@@ -253,6 +260,8 @@ mod tests {
             max_rows: 10,
             read_only: false,
             params: vec![],
+            srv: false,
+            confirm_writes: None,
         }
     }
 

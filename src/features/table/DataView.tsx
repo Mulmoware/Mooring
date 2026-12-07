@@ -5,9 +5,10 @@ import { api, toAppError } from "@/lib/api";
 import { formatInt, qualifiedName } from "@/lib/format";
 import { quoteIdent } from "@/lib/engine";
 import type { AppError, Cell, Column, EditStatement, Filter, FilterOp, TableStructure } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { ErrorCard } from "@/features/results/ResultPanel";
-import { actions, engineOf, useStore, type Tab, type TableTab } from "@/store";
+import { actions, engineOf, getState, useStore, type Tab, type TableTab } from "@/store";
+import { guardWrite, needsWriteConfirm } from "@/features/confirm/confirm";
 import { CopyButton } from "./StructureViews";
 import { setSelectedRows } from "@/features/export/model";
 import { buildEdit, clearPending, editInfo, isDirty, newRowValues, updatePending, usePending, type Pending } from "./edits";
@@ -51,7 +52,7 @@ function FilterForm({ columns, onAdd, onCancel }: { columns: string[]; onAdd: (f
         e.preventDefault();
         submit();
       }}
-      onKeyDown={(e) => e.key === "Escape" && onCancel()}
+      onKeyDown={(e) => !isImeKey(e) && e.key === "Escape" && onCancel()}
     >
       <select aria-label={t("filter.column")} value={column} onChange={(e) => setColumn(e.target.value)} className={cn(SELECT, "font-mono")}>
         {columns.map((c) => (
@@ -386,6 +387,11 @@ async function rowValues(p: Pending, rowCount: number, row: number): Promise<Cel
 
 type MenuAt = { row: number; col: number; x: number; y: number; value: Cell | undefined };
 
+/** 需要确认时才去生成语句预览，不需要时不多跑一趟后端 */
+async function previewIfNeeded(conn: Parameters<typeof needsWriteConfirm>[0], fn: () => Promise<string>) {
+  return needsWriteConfirm(conn) ? fn().catch(() => "") : "";
+}
+
 export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStructure | null }) {
   const t = useT();
   const run = tab.run;
@@ -486,6 +492,10 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
     setFailure(null);
     try {
       const edit = await buildEdit(pending, columns, st, info.key);
+      const conn = getState().conns.find((c) => c.id === tab.connId);
+      const preview = async () => (await api.editPreview(tab.connId, tt.database, edit)).map((x) => x.sql).join("\n");
+      // 生产 / 预发布：先给用户看要执行的语句
+      if (conn && !(await guardWrite(conn, t("confirm.saveEdits", { summary: summaryText(pending, t) }), await previewIfNeeded(conn, preview)))) return;
       const r = await api.editApply(tab.connId, tt.database, edit);
       if (r.status === "ok") {
         const summary = summaryText(pending, t);

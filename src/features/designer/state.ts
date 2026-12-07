@@ -4,7 +4,9 @@
 import { useSyncExternalStore } from "react";
 import { api, toAppError } from "@/lib/api";
 import type { AppError, Engine, TableDesign } from "@/lib/types";
-import { actions, type Loadable } from "@/store";
+import { actions, getState, type Loadable } from "@/store";
+import { t as tr } from "@/i18n";
+import { guardWrite } from "@/features/confirm/confirm";
 import { alterDraft, createDraft, statements, type Ctx, type Draft } from "./ddl";
 
 export type DdlTab = "diff" | "full" | "orig";
@@ -157,6 +159,8 @@ export const designer = {
     if (!s || !d || s.applying || s.design.status !== "ok") return;
     const stmts = statements(ctxOf(s, s.design.data), d);
     if (!stmts.length) return;
+    const conn = getState().conns.find((c) => c.id === s.connId);
+    if (!(await guardWrite(conn, tr("confirm.applyDdl"), stmts.join("\n")))) return;
     patch(tabId, { applying: true, failure: null });
     const newName = d.name.trim();
     const touched = [s.origName, newName].filter((x): x is string => !!x);

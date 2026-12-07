@@ -1,5 +1,5 @@
 /** 数据库类型；旧配置没有这个字段时按 postgres */
-export type Engine = "postgres" | "mysql" | "redis";
+export type Engine = "postgres" | "mysql" | "redis" | "mongo";
 export type Env = "local" | "dev" | "test" | "pre" | "prod";
 export type SslMode = "disable" | "prefer" | "require" | "verify-full";
 
@@ -19,6 +19,10 @@ export interface ConnectionConfig {
   maxRows: number;
   readOnly: boolean;
   params: [string, string][];
+  /** MongoDB：主机是 SRV 地址（mongodb+srv://） */
+  srv?: boolean;
+  /** 写操作执行前二次确认；没设置过（null）时生产、预发布确认 */
+  confirmWrites?: boolean | null;
 }
 
 export interface ConnectionInfo extends ConnectionConfig {
@@ -68,7 +72,11 @@ export type Reason =
   | "groupNameRequired"
   | "groupNotEmpty"
   | "readOnly"
-  | "wrongEngine";
+  | "wrongEngine"
+  | "noRowKey"
+  | "rowNotMatched"
+  | "badDocument"
+  | "aggWrite";
 
 export type AppError =
   | DbError
@@ -383,6 +391,11 @@ export interface AppMemory {
   /** 界面所在的 WebView 进程（界面、GPU、网络） */
   webview: number;
   webviewProcesses: number;
+  /** 缓存的查询结果（估算，算在主进程里） */
+  results: number;
+  resultSets: number;
+  /** 有活动会话的连接个数 */
+  connections: number;
 }
 
 // ---------------- 表设计器 ----------------
@@ -415,4 +428,89 @@ export interface TableDesign {
   /** [排序规则, 字符集, 是否该字符集的默认] */
   collations: [string, string, boolean][];
   backslash: boolean;
+}
+
+// ---------------- MongoDB ----------------
+
+/** Canonical Extended JSON：{"$oid": …}、{"$date": {"$numberLong": …}}、{"$numberInt": …} 等，类型不丢 */
+export type EJson = unknown;
+export type EJsonDoc = Record<string, EJson>;
+
+export interface MongoTopology {
+  kind: "standalone" | "replicaSet" | "sharded";
+  setName: string | null;
+  members: number;
+  atlas: boolean;
+  readPreference: string;
+}
+
+export interface MongoDbInfo {
+  name: string;
+  size: number | null;
+  empty: boolean;
+}
+
+export interface MongoCollInfo {
+  name: string;
+  kind: "collection" | "view" | "timeseries";
+  /** 估计的文档数；视图没有 */
+  count: number | null;
+}
+
+export interface MongoStats {
+  count: number | null;
+  size: number | null;
+  avgObjSize: number | null;
+  storageSize: number | null;
+  nindexes: number | null;
+}
+
+export interface MongoFindRequest {
+  filter: EJson | null;
+  projection: EJson | null;
+  sort: EJson | null;
+  limit: number;
+  skip?: number;
+}
+
+export interface MongoFindResult {
+  docs: EJsonDoc[];
+  total: number | null;
+  /** 没有筛选条件时总数是估计值 */
+  estimated: boolean;
+  elapsedMs: number;
+  plan: { indexes: string[]; collscan: boolean } | null;
+}
+
+export interface MongoAggPreview {
+  counts: (number | null)[];
+  errors: (string | null)[];
+  docs: EJsonDoc[];
+  elapsedMs: number;
+}
+
+export interface MongoIndex {
+  name: string;
+  keys: EJson;
+  unique: boolean;
+  sparse: boolean;
+  hidden: boolean;
+  ttlSeconds: number | null;
+  partial: EJson | null;
+  size: number | null;
+  ops: number | null;
+  since: number | null;
+}
+
+export interface MongoSchemaField {
+  path: string;
+  present: number;
+  types: [string, number][];
+  values: [string, number][];
+  arrayAvg: number | null;
+}
+
+export interface MongoSchema {
+  sampled: number;
+  fields: MongoSchemaField[];
 }

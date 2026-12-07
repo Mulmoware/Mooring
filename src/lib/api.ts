@@ -30,6 +30,16 @@ import type {
   ExportSource,
   ExportSpec,
   TableDesign,
+  EJson,
+  MongoAggPreview,
+  MongoCollInfo,
+  MongoDbInfo,
+  MongoFindRequest,
+  MongoFindResult,
+  MongoIndex,
+  MongoSchema,
+  MongoStats,
+  MongoTopology,
 } from "./types";
 
 /** null：连接配置里的默认库 */
@@ -59,7 +69,7 @@ export const api = {
   removeGroup: (name: string) => invoke<string[]>("remove_group", { name }),
   moveConnection: (id: string, group: string) => invoke<string[]>("move_connection", { id, group }),
   testConnection: (input: ConnectionInput) =>
-    invoke<{ elapsedMs: number; serverVersion: string }>("test_connection", { input }),
+    invoke<{ elapsedMs: number; serverVersion: string; topology?: MongoTopology }>("test_connection", { input }),
   saveConnection: (input: ConnectionInput) => invoke<ConnectionConfig>("save_connection", { input }),
   deleteConnection: (id: string) => invoke<void>("delete_connection", { id }),
   connect: (id: string) => invoke<{ serverVersion: string }>("connect", { id }),
@@ -121,4 +131,27 @@ export const api = {
   ddlApply: (connId: string, database: Db, statements: string[]) => invoke<ApplyResult>("ddl_apply", { connId, database, statements }),
   /** 由后端写剪贴板：异步拿到数据后 WebView 自己写会被拒绝 */
   clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
+  // MongoDB：文档用 Canonical Extended JSON 传递
+  mongoOverview: (connId: string) => invoke<MongoTopology>("mongo_overview", { connId }),
+  mongoDatabases: (connId: string) => invoke<MongoDbInfo[]>("mongo_databases", { connId }),
+  mongoCollections: (connId: string, database: string) => invoke<MongoCollInfo[]>("mongo_collections", { connId, database }),
+  mongoStats: (connId: string, database: string, collection: string) =>
+    invoke<MongoStats>("mongo_stats", { connId, database, collection }),
+  mongoFind: (connId: string, database: string, collection: string, request: MongoFindRequest) =>
+    invoke<MongoFindResult>("mongo_find", { connId, database, collection, request }),
+  mongoUpdate: (connId: string, database: string, collection: string, id: EJson, update: EJson) =>
+    invoke<{ matched: number; modified: number }>("mongo_update", { connId, database, collection, id, update }),
+  mongoAggregate: (
+    connId: string,
+    database: string,
+    collection: string,
+    stages: { stage: EJson; enabled: boolean }[],
+    selected: number,
+    sample: number,
+    limit: number,
+  ) => invoke<MongoAggPreview>("mongo_aggregate", { connId, database, collection, stages, selected, sample, limit }),
+  mongoIndexes: (connId: string, database: string, collection: string) =>
+    invoke<MongoIndex[]>("mongo_indexes", { connId, database, collection }),
+  mongoSchema: (connId: string, database: string, collection: string, sample: number) =>
+    invoke<MongoSchema>("mongo_schema", { connId, database, collection, sample }),
 };

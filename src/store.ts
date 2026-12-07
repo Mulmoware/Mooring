@@ -2,6 +2,9 @@ import { useSyncExternalStore } from "react";
 import { api, toAppError, type ConnectionInput } from "@/lib/api";
 import { isConnectionFailure } from "@/lib/errors";
 import { getGeneral } from "@/settings/general";
+import { t as tr } from "@/i18n";
+import { sqlWrites } from "@/lib/writes";
+import { confirmWrite, needsWriteConfirm } from "@/features/confirm/confirm";
 import type { SettingsSection } from "@/features/settings/SettingsDialog";
 import type { ExportRequest } from "@/features/export/model";
 import type {
@@ -12,6 +15,9 @@ import type {
   Engine,
   Filter,
   HistoryInput,
+  MongoCollInfo,
+  MongoDbInfo,
+  MongoTopology,
   QueryEvent,
   QuerySummary,
   SchemaInfo,
@@ -24,6 +30,8 @@ export type ConnStatus = "off" | "connecting" | "on" | "error";
 export interface ConnState extends ConnectionInfo {
   status: ConnStatus;
   error?: AppError;
+  /** MongoDB：连上后读到的部署形态 */
+  topology?: MongoTopology;
 }
 
 export type RunState =
@@ -55,6 +63,16 @@ export interface TableTab {
   detailRow: number | null;
 }
 
+/** MongoDB 标签的子页 */
+export type MongoSub = "docs" | "agg" | "idx" | "schema";
+
+/** MongoDB 标签：collection 为 null 时显示库里的集合列表，让用户选 */
+export interface MongoTab {
+  database: string;
+  collection: string | null;
+  sub: MongoSub;
+}
+
 /** 表设计器标签：table 为 null 时是新建表 */
 export interface DesignerTab {
   database: string | null;
@@ -70,6 +88,8 @@ export interface Tab {
   table?: TableTab;
   /** 表设计器标签 */
   designer?: DesignerTab;
+  /** MongoDB 连接的标签 */
+  mongo?: MongoTab;
   connId: string;
   /** 标签序号，标题由界面按当前语言生成（“查询 3” / “Query 3”） */
   seq: number;
@@ -78,6 +98,8 @@ export interface Tab {
   cursor: { line: number; col: number };
 }
 
+export type StoreState = State;
+
 interface State {
   conns: ConnState[];
   /** 分组顺序，包含空分组 */
@@ -85,7 +107,8 @@ interface State {
   tabs: Tab[];
   activeTabId: string | null;
   /** group：从分组右键“新建连接”打开时预选的分组 */
-  dialog: { open: boolean; group?: string };
+  /** editId：编辑已有连接 */
+  dialog: { open: boolean; group?: string; editId?: string };
   settings: { open: boolean; section: SettingsSection };
   /** 查询历史页（⌘Y）盖在标签内容上；rev 每记一条加一，打开的历史页据此刷新 */
   history: { open: boolean; rev: number };
@@ -96,6 +119,9 @@ interface State {
   schemas: Record<string, Loadable<SchemaInfo[]>>;
   tables: Record<string, Loadable<TableInfo[]>>;
   structures: Record<string, Loadable<TableStructure>>;
+  /** MongoDB 的库（键 metaKey(连接)）和集合（键 metaKey(连接, 库)） */
+  mongoDbs: Record<string, Loadable<MongoDbInfo[]>>;
+  mongoColls: Record<string, Loadable<MongoCollInfo[]>>;
   /** 对象树节点展开状态；没有记录时用各层的默认值 */
   expanded: Record<string, boolean>;
 }
@@ -113,6 +139,8 @@ let state: State = {
   schemas: {},
   tables: {},
   structures: {},
+  mongoDbs: {},
+  mongoColls: {},
   expanded: {},
 };
 
@@ -150,7 +178,7 @@ function patchTab(id: string, patch: Partial<Tab> | ((t: Tab) => Partial<Tab>)) 
   }));
 }
 
-type MetaMap = "databases" | "schemas" | "tables" | "structures";
+type MetaMap = "databases" | "schemas" | "tables" | "structures" | "mongoDbs" | "mongoColls";
 
 async function loadInto<T>(map: MetaMap, key: string, force: boolean, fn: () => Promise<T>) {
   const cur = state[map][key];
@@ -174,6 +202,8 @@ function dropMeta(connId: string) {
     schemas: keep(s.schemas),
     tables: keep(s.tables),
     structures: keep(s.structures),
+    mongoDbs: keep(s.mongoDbs),
+    mongoColls: keep(s.mongoColls),
   }));
 }
 
@@ -214,6 +244,9 @@ export const actions = {
   openDialog(group?: string) {
     set({ dialog: { open: true, group } });
   },
+  openEditDialog(id: string) {
+    set({ dialog: { open: true, editId: id } });
+  },
   closeDialog() {
     set({ dialog: { open: false } });
   },
@@ -241,7 +274,8 @@ export const actions = {
       return { groups, conns: exists ? s.conns.map((c) => (c.id === cfg.id ? next : c)) : [...s.conns, next] };
     });
     set({ dialog: { open: false } });
-    actions.openQueryTab(cfg.id);
+    // 编辑已有连接时只重连，不另开标签
+    if (!input.config.id) actions.openQueryTab(cfg.id);
     await actions.connect(cfg.id);
   },
 
@@ -251,6 +285,12 @@ export const actions = {
     try {
       const r = await api.connect(id);
       patchConn(id, { status: "on", connected: true, serverVersion: r.serverVersion });
+      if (engineOf(id) === "mongo") {
+        api
+          .mongoOverview(id)
+          .then((topology) => patchConn(id, { topology }))
+          .catch(() => {});
+      }
     } catch (e) {
       patchConn(id, { status: "error", connected: false, error: toAppError(e) });
     }
@@ -259,14 +299,16 @@ export const actions = {
   /** 点击侧边栏连接：已有该连接的标签就切过去，否则新开一个查询标签 */
   openQueryTab(connId: string, forceNew = false) {
     const existing = !forceNew && state.tabs.find((t) => t.connId === connId && !t.table && !t.designer);
+    const conn = state.conns.find((c) => c.id === connId);
     if (existing) {
       set((s) => ({ activeTabId: existing.id, history: { ...s.history, open: false } }));
     } else {
       const id = `tab-${++tabSeq}`;
       const tab: Tab = { id, connId, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 } };
+      // MongoDB 没有 SQL 编辑器：先显示默认库的集合列表
+      if (conn?.engine === "mongo") tab.mongo = { database: conn.database.trim(), collection: null, sub: "docs" };
       set((s) => ({ tabs: [...s.tabs, tab], activeTabId: id, history: { ...s.history, open: false } }));
     }
-    const conn = state.conns.find((c) => c.id === connId);
     if (conn && (conn.status === "off" || conn.status === "error")) void actions.connect(connId);
   },
 
@@ -302,8 +344,39 @@ export const actions = {
   refreshTree(connId: string) {
     dropMeta(connId);
     // MySQL 的对象树从库（schema 层）开始
-    if (engineOf(connId) === "mysql") void actions.loadSchemas(connId, null, true);
+    const engine = engineOf(connId);
+    if (engine === "mysql") void actions.loadSchemas(connId, null, true);
+    else if (engine === "mongo") void actions.loadMongoDbs(connId, true);
     else void actions.loadDatabases(connId);
+  },
+  loadMongoDbs(connId: string, force = false) {
+    return loadInto("mongoDbs", metaKey(connId), force, () => api.mongoDatabases(connId));
+  },
+  loadMongoColls(connId: string, db: string, force = false) {
+    return loadInto("mongoColls", metaKey(connId, db), force, () => api.mongoCollections(connId, db));
+  },
+
+  // ---------------- MongoDB 标签 ----------------
+
+  /** 打开一个集合：已经开着就切过去；当前标签是这个连接还没选集合的标签就直接用它 */
+  openCollection(connId: string, database: string, collection: string, sub?: MongoSub) {
+    const existing = state.tabs.find((t) => t.connId === connId && t.mongo?.database === database && t.mongo.collection === collection);
+    const active = state.tabs.find((t) => t.id === state.activeTabId);
+    const target = existing ?? (active?.connId === connId && active.mongo && active.mongo.collection === null ? active : undefined);
+    if (target) {
+      patchTab(target.id, { mongo: { database, collection, sub: sub ?? target.mongo?.sub ?? "docs" } });
+      set((s) => ({ activeTabId: target.id, history: { ...s.history, open: false } }));
+      return target.id;
+    }
+    const id = `tab-${++tabSeq}`;
+    const tab: Tab = { id, connId, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 }, mongo: { database, collection, sub: sub ?? "docs" } };
+    set((s) => ({ tabs: [...s.tabs, tab], activeTabId: id, history: { ...s.history, open: false } }));
+    const conn = state.conns.find((c) => c.id === connId);
+    if (conn && (conn.status === "off" || conn.status === "error")) void actions.connect(connId);
+    return id;
+  },
+  setMongoTab(tabId: string, patch: Partial<MongoTab>) {
+    patchTab(tabId, (t) => (t.mongo ? { mongo: { ...t.mongo, ...patch } } : {}));
   },
 
   // ---------------- 表标签 ----------------
@@ -466,6 +539,18 @@ export const actions = {
     });
   },
 
+  /** 后台查询标签页里已完成的结果（释放内存用；标签页回到未运行，SQL 还在） */
+  backgroundResults(): string[] {
+    return state.tabs
+      .filter((t) => t.id !== state.activeTabId && !t.table && !t.designer && t.run.kind === "done" && t.run.summary.resultId)
+      .map((t) => t.id);
+  },
+  releaseBackgroundResults() {
+    const ids = new Set(actions.backgroundResults());
+    for (const t of state.tabs) if (ids.has(t.id)) releaseResult(t.run);
+    set((s) => ({ tabs: s.tabs.map((t) => (ids.has(t.id) ? { ...t, run: { kind: "idle" } } : t)) }));
+  },
+
   setSql(tabId: string, sql: string) {
     patchTab(tabId, { sql });
   },
@@ -478,6 +563,9 @@ export const actions = {
   async run(tabId: string, sql: string, offset = 0) {
     const tab = state.tabs.find((t) => t.id === tabId);
     if (!tab || tab.run.kind === "running" || !sql.trim()) return;
+    // 生产 / 预发布环境：改数据或结构的语句先确认
+    const conn = state.conns.find((c) => c.id === tab.connId);
+    if (needsWriteConfirm(conn) && sqlWrites(sql) && !(await confirmWrite({ conn: conn!, action: tr("confirm.runSql"), detail: sql.trim() }))) return;
     await execute(tabId, sql, offset, () => api.runQuery(tab.connId, null, sql, (ev) => onEvent(tabId, ev)));
   },
 

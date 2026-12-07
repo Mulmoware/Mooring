@@ -33,6 +33,7 @@ rust_xlsxwriter = { version = "0.105", default-features = false, features = ["co
 encoding_rs = "0.8"
 arboard = { version = "3", default-features = false }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+mongodb = "3.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

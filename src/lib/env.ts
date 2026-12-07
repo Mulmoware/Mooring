@@ -16,9 +16,15 @@ export function envLabel(env: Env, t: T) {
   return t(`env.${env}`);
 }
 
+/** 标签上用的短名：英文是 PROD / STAGING / TEST，侧边栏窄，放得下 */
+export function envShort(env: Env, t: T) {
+  return t(`env.tag.${env}`);
+}
+
+/** 标题栏的环境标签：“生产 · 只读”“PROD · read-only”“本地 · 可写” */
 export function envTag(env: Env, readOnly: boolean, t: T) {
-  const suffix = readOnly ? t("env.readOnly") : env === "local" || env === "dev" ? t("env.writable") : "";
-  const label = envLabel(env, t) + (suffix ? " · " + suffix : "");
+  const suffix = readOnly ? t("env.tag.readOnly") : env === "local" || env === "dev" ? t("env.tag.writable") : "";
+  const label = envShort(env, t) + (suffix ? " · " + suffix : "");
   const style =
     env === "prod"
       ? { background: "var(--prod-soft)", color: "var(--prod)" }

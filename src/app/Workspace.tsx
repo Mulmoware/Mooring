@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "@/i18n";
 import { ENV_COLOR } from "@/lib/env";
 import { cn } from "@/lib/utils";
@@ -8,6 +8,8 @@ import { TablePane } from "@/features/table/TablePane";
 import { RedisPane } from "@/features/redis/RedisPane";
 import { HistoryPane } from "@/features/history/HistoryPane";
 import { DesignerPane } from "@/features/designer/DesignerPane";
+import { MongoPane } from "@/features/mongo/MongoPane";
+import { forgetMongoTab } from "@/features/mongo/state";
 import { forgetDesigner, useDesignerDirty } from "@/features/designer/state";
 import { clearPending, useDirtyTabs } from "@/features/table/edits";
 import { ICON } from "@/lib/icons";
@@ -21,14 +23,64 @@ function TabBar() {
   const conns = useStore((s) => s.conns);
   const historyOpen = useStore((s) => s.history.open);
   const dirtyTabs = [...useDirtyTabs().split(","), ...useDesignerDirty().split(",")];
+  const strip = useRef<HTMLDivElement>(null);
+  // 标签放不下时横向滚动，右侧的说明文字让出位置
+  const [crowded, setCrowded] = useState(false);
+  const hint = useRef<HTMLSpanElement>(null);
+  const hintW = useRef(0);
+  // 左右还有被滚出去的标签时，那一侧渐隐
+  const [edge, setEdge] = useState({ l: false, r: false });
+  const updateEdges = () => {
+    const el = strip.current;
+    if (!el) return;
+    const l = el.scrollLeft > 1;
+    const r = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setEdge((e) => (e.l === l && e.r === r ? e : { l, r }));
+  };
+  useLayoutEffect(() => {
+    const el = strip.current;
+    if (!el) return;
+    // 说明文字显示时记下它的宽度；隐藏后，要等标签在让出这段宽度后仍然放得下才重新显示，免得来回闪
+    const check = () => {
+      if (hint.current) hintW.current = hint.current.offsetWidth;
+      const room = el.clientWidth - (hint.current ? 0 : hintW.current);
+      setCrowded(el.scrollWidth > room + 1);
+      updateEdges();
+    };
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tabs.length, historyOpen, crowded]);
+  // 切换标签后把它滚进可见范围
+  useEffect(() => {
+    strip.current?.querySelector<HTMLElement>("[data-active]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeId, tabs.length]);
+  const mask =
+    edge.l || edge.r
+      ? `linear-gradient(to right, ${edge.l ? "transparent" : "#000"}, #000 28px, #000 calc(100% - 28px), ${edge.r ? "transparent" : "#000"})`
+      : undefined;
   return (
-    <div className="flex h-[38px] shrink-0 items-end gap-0.5 border-b border-bd px-3">
+    <div className="flex h-[38px] shrink-0 items-end border-b border-bd px-3">
+      <div
+        ref={strip}
+        onScroll={updateEdges}
+        style={{ maskImage: mask, WebkitMaskImage: mask }}
+        onWheel={(e) => {
+          // 鼠标滚轮竖着滚时也能左右翻标签
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY;
+        }}
+        className="-mb-px flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
       {tabs.map((tab) => {
         const on = tab.id === activeId && !historyOpen;
         const conn = conns.find((c) => c.id === tab.connId);
         const tt = tab.table;
         const dz = tab.designer;
         const redis = conn?.engine === "redis";
+        const mg = conn?.engine === "mongo" ? tab.mongo : undefined;
+        // 不是临时 SQL 标签（表、设计器、Redis、MongoDB）
+        const fixed = !!(tt || dz || redis || mg);
         const plain = tt && (tt.schema === "public" || (conn?.engine === "mysql" && tt.schema === conn.database));
         const title = dz
           ? dz.table
@@ -40,26 +92,34 @@ function TabBar() {
             : `${tt.schema}.${tt.name}`
           : redis
             ? t("tabs.redisTitle", { db: conn.database || "0" })
-            : t("tabs.queryTitle", { n: tab.seq });
+            : mg
+              ? mg.collection ?? (mg.database || t("tabs.mongoHome"))
+              : t("tabs.queryTitle", { n: tab.seq });
         return (
           <div
             key={tab.id}
+            data-active={on || undefined}
             className={cn(
-              "group -mb-px flex h-[33px] min-w-0 items-center gap-[7px] rounded-t-lg border border-b-0 pr-1.5 pl-3.5",
-              !tt && !dz && !redis && "italic",
+              "group flex h-[33px] shrink-0 items-center gap-[7px] rounded-t-lg border border-b-0 pr-1.5 pl-3.5 whitespace-nowrap",
+              !fixed && "italic",
               on ? "border-bd bg-surf text-tx" : "border-transparent text-mu",
             )}
           >
-            <button type="button" onClick={() => actions.selectTab(tab.id)} className="flex items-center gap-[7px]">
+            <button type="button" onClick={() => actions.selectTab(tab.id)} className="flex min-w-0 items-center gap-[7px] whitespace-nowrap">
               <span className="size-[7px] shrink-0 rounded-full" style={{ background: conn ? ENV_COLOR[conn.env] : "var(--mu)" }} />
-              {(tt || dz) && (
+              {(tt || dz || mg) && (
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" strokeWidth="1.8" aria-hidden className="shrink-0">
-                  <path d={ICON.table} />
+                  <path d={mg ? (mg.collection ? ICON.collection : ICON.db) : ICON.table} />
                 </svg>
               )}
-              <span className={cn("truncate", (tt || dz?.table) && "font-mono text-[12.5px]")}>{title}</span>
+              <span className={cn("max-w-[160px] truncate", (tt || dz?.table || mg?.collection) && "font-mono text-[12.5px]")} title={title}>
+                {title}
+              </span>
+              {!fixed && <span className="shrink-0 text-[11px] text-mu not-italic">{t("tabs.temp")}</span>}
               {dirtyTabs.includes(tab.id) && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={t("edit.pending")} />}
-              <span className="text-[11px] text-mu not-italic">{conn?.name}</span>
+              <span className="max-w-[120px] truncate text-[11px] text-mu not-italic" title={conn?.name}>
+                {conn?.name}
+              </span>
             </button>
             <button
               type="button"
@@ -68,6 +128,7 @@ function TabBar() {
                 forgetEditorState(tab.id);
                 clearPending(tab.id);
                 forgetDesigner(tab.id);
+                forgetMongoTab(tab.id);
                 actions.closeTab(tab.id);
               }}
               className="flex size-5 items-center justify-center rounded-md not-italic opacity-0 group-hover:opacity-100 hover:bg-sel"
@@ -78,7 +139,7 @@ function TabBar() {
         );
       })}
       {historyOpen && (
-        <div className="-mb-px flex h-[33px] min-w-0 items-center gap-[7px] rounded-t-lg border border-b-0 border-bd bg-surf pr-1.5 pl-3.5 text-tx">
+        <div data-active className="flex h-[33px] shrink-0 items-center gap-[7px] rounded-t-lg border border-b-0 border-bd bg-surf pr-1.5 pl-3.5 whitespace-nowrap text-tx">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--mu)" strokeWidth="1.8" aria-hidden className="shrink-0">
             <circle cx="12" cy="12" r="9" />
             <path d="M12 7v5l3 2" />
@@ -94,8 +155,12 @@ function TabBar() {
           </button>
         </div>
       )}
-      <div className="flex-1" />
-      <span className="self-center text-xs text-mu">{t("tabs.hint")}</span>
+      </div>
+      {!crowded && tabs.length > 0 && (
+        <span ref={hint} className="shrink-0 self-center pl-3 text-xs whitespace-nowrap text-mu">
+          {t("tabs.hint")}
+        </span>
+      )}
     </div>
   );
 }
@@ -226,6 +291,8 @@ export function Workspace() {
           <TablePane key={tab.id} tab={tab} />
         ) : conn?.engine === "redis" ? (
           <RedisPane key={tab.id} tab={tab} conn={conn} />
+        ) : conn?.engine === "mongo" ? (
+          <MongoPane key={tab.id} tab={tab} conn={conn} />
         ) : (
           <QueryPane key={tab.id} tab={tab} />
         )}

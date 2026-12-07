@@ -35,6 +35,9 @@ export function useExportJob(): ExportJob | null {
   return useSyncExternalStore(subscribe, () => jobs.find((j) => j.status === "running") ?? jobs[jobs.length - 1] ?? null);
 }
 
+/** 当前的导出任务（内存曲线记录峰值时在做什么） */
+export const getExportJobs = (): readonly ExportJob[] => jobs;
+
 export function dismissJob(id: number) {
   jobs = jobs.filter((j) => j.id !== id);
   emit();

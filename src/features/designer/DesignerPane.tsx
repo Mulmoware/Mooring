@@ -5,7 +5,7 @@ import { api } from "@/lib/api";
 import { errorText } from "@/lib/errors";
 import { highlight } from "@/lib/sqlHighlight";
 import type { TableDesign } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import type { ConnState, Tab } from "@/store";
 import {
   TYPE_HINTS,
@@ -547,7 +547,7 @@ function ConfirmDrop({ table, names, onCancel, onGo }: { table: string; names: s
   const [typed, setTyped] = useState("");
   const ok = typed === table;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();
+    const onKey = (e: KeyboardEvent) => !isImeKey(e) && e.key === "Escape" && onCancel();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
@@ -571,7 +571,7 @@ function ConfirmDrop({ table, names, onCancel, onGo }: { table: string; names: s
           value={typed}
           spellCheck={false}
           onChange={(e) => setTyped(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && ok && onGo()}
+          onKeyDown={(e) => !isImeKey(e) && e.key === "Enter" && ok && onGo()}
           className="h-[34px] rounded-lg border border-bd bg-bg px-2.5 font-mono text-tx"
         />
         <div className="flex justify-end gap-2">

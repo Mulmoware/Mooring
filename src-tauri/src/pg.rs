@@ -313,6 +313,8 @@ mod tests {
                 max_rows,
                 read_only,
                 params: vec![],
+                srv: false,
+                confirm_writes: None,
             },
             p[3].to_string(),
         ))

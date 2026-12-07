@@ -44,6 +44,10 @@ pub enum Reason {
     NoRowKey,
     /// UPDATE / DELETE 没有命中正好一行：这行可能已被别人修改或删除
     RowNotMatched,
+    /// MongoDB：输入的筛选、投影、排序、聚合阶段或文档不是合法的 Extended JSON / 文档
+    BadDocument,
+    /// MongoDB：聚合预览里有会写数据的阶段（$out / $merge）
+    AggWrite,
 }
 
 #[derive(Debug, Clone, Serialize)]

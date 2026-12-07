@@ -7,6 +7,7 @@ import { StatusBar } from "@/app/StatusBar";
 import { NewConnectionDialog } from "@/features/connections/NewConnectionDialog";
 import { SettingsDialog } from "@/features/settings/SettingsDialog";
 import { ExportDialog } from "@/features/export/ExportDialog";
+import { ConfirmWriteDialog } from "@/features/confirm/ConfirmWriteDialog";
 import { actions } from "@/store";
 
 const MAC = navigator.userAgent.includes("Mac");
@@ -46,6 +47,7 @@ export default function App() {
       <NewConnectionDialog />
       <SettingsDialog />
       <ExportDialog />
+      <ConfirmWriteDialog />
     </div>
   );
 }

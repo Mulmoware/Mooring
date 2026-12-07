@@ -6,9 +6,13 @@ export interface General {
   history: boolean;
   /** 生产环境（prod）的连接不记历史 */
   historySkipProd: boolean;
+  /** 内存超过多少 MB 时在状态栏提醒；0 为不提醒 */
+  memoryAlertMb: number;
+  /** 写操作二次确认的总开关；关掉后所有连接都不再确认 */
+  confirmWrites: boolean;
 }
 
-const DEFAULTS: General = { history: true, historySkipProd: false };
+const DEFAULTS: General = { history: true, historySkipProd: false, memoryAlertMb: 500, confirmWrites: true };
 const KEY = "mooring.general";
 
 function load(): General {

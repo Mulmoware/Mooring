@@ -13,7 +13,7 @@ use crate::history::{HistoryEntry, HistoryInput, HistoryPage, HistoryQuery, Hist
 use crate::pg::{self, QueryEvent, QuerySummary};
 use crate::results::ResultStore;
 use crate::edit::{self, ApplyFailure, Dialect, Statement, TableEdit};
-use crate::{export, mysql, pg_meta, redis_kv, secret};
+use crate::{export, mongo, mysql, pg_meta, redis_kv, secret};
 
 /// 一条已建立的会话，按连接的数据库类型分开
 #[allow(clippy::large_enum_variant)] // 会话都放在 Arc 里，大小差异无所谓
@@ -21,6 +21,7 @@ pub enum Session {
     Pg(pg::Session),
     My(mysql::Session),
     Redis(redis_kv::Session),
+    Mongo(mongo::Session),
 }
 
 impl Session {
@@ -29,6 +30,7 @@ impl Session {
             Engine::Postgres => Session::Pg(pg::connect(cfg, password).await?),
             Engine::Mysql => Session::My(mysql::connect(cfg, password).await?),
             Engine::Redis => Session::Redis(redis_kv::connect(cfg, password).await?),
+            Engine::Mongo => Session::Mongo(mongo::connect(cfg, password).await?),
         })
     }
 
@@ -37,6 +39,8 @@ impl Session {
             Session::Pg(s) => s.client.is_closed(),
             Session::My(s) => s.is_closed(),
             Session::Redis(s) => s.is_closed(),
+            // 驱动自己断线重连
+            Session::Mongo(_) => false,
         }
     }
 
@@ -45,6 +49,7 @@ impl Session {
             Session::Pg(s) => &s.server_version,
             Session::My(s) => &s.server_version,
             Session::Redis(s) => &s.server_version,
+            Session::Mongo(s) => &s.server_version,
         }
     }
 
@@ -52,7 +57,14 @@ impl Session {
         match self {
             Session::Pg(s) => s.cancel().await,
             Session::My(s) => s.cancel().await,
-            Session::Redis(_) => Ok(()),
+            Session::Redis(_) | Session::Mongo(_) => Ok(()),
+        }
+    }
+
+    fn mongo(&self) -> AppResult<&mongo::Session> {
+        match self {
+            Session::Mongo(s) => Ok(s),
+            _ => Err(AppError::Invalid(Reason::WrongEngine)),
         }
     }
 
@@ -226,6 +238,9 @@ pub struct ConnectionInput {
 pub struct TestResult {
     pub elapsed_ms: u64,
     pub server_version: String,
+    /// MongoDB 的部署形态（副本集几个节点、是否 Atlas）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<mongo::Topology>,
 }
 
 fn resolve_password(input: &ConnectionInput) -> AppResult<Option<String>> {
@@ -247,6 +262,10 @@ pub async fn test_connection(input: ConnectionInput) -> AppResult<TestResult> {
     Ok(TestResult {
         elapsed_ms,
         server_version: s.server_version().to_string(),
+        topology: match &s {
+            Session::Mongo(m) => Some(m.topology.clone()),
+            _ => None,
+        },
     })
 }
 
@@ -332,7 +351,7 @@ async fn run_on(
     let out = match &*session {
         Session::Pg(s) => pg::run_query(s, sql, result, emit).await,
         Session::My(s) => mysql::run_query(s, sql, result, emit).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     };
     if out.is_err() {
         state.results.remove(&id);
@@ -380,7 +399,7 @@ pub async fn list_databases(state: State<'_, AppState>, conn_id: String) -> AppR
         }),
         // MySQL 的数据库在对象树里放在 schema 层，这里不分库
         Session::My(s) => Ok(DatabaseList { current: s.config.database.clone(), databases: vec![] }),
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -394,7 +413,7 @@ pub async fn list_schemas(
     match &*s {
         Session::Pg(s) => pg_meta::list_schemas(&s.client).await,
         Session::My(s) => mysql::list_schemas(s).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -409,7 +428,7 @@ pub async fn list_tables(
     match &*s {
         Session::Pg(s) => pg_meta::list_tables(&s.client, &schema).await,
         Session::My(s) => mysql::list_tables(s, &schema).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -425,7 +444,7 @@ pub async fn table_structure(
     match &*s {
         Session::Pg(s) => pg_meta::table_structure(&s.client, &schema, &table).await,
         Session::My(s) => mysql::table_structure(s, &schema, &table).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -449,7 +468,7 @@ pub async fn browse_table(
     let sql = match &*s {
         Session::Pg(_) => pg_meta::browse_sql(&request),
         Session::My(s) => mysql::browse_sql(&request, s.backslash_escapes()),
-        Session::Redis(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
     };
     let summary = run_on(&state, &conn_id, database.as_deref(), &sql, &on_event).await?;
     Ok(BrowseResult { summary, sql })
@@ -471,7 +490,7 @@ pub async fn count_rows(
             Ok(s.client.query_one(sql.as_str(), &[]).await?.get(0))
         }
         Session::My(s) => mysql::count_rows(s, &schema, &table, &filters).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -489,7 +508,7 @@ pub async fn estimate_rows(
     let s = match &*s {
         Session::Pg(s) => s,
         Session::My(s) => return mysql::estimate_rows(s, &schema, &table, &filters).await,
-        Session::Redis(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
     };
     let sql = pg_meta::count_sql(&schema, &table, &filters).replacen("SELECT count(*)", "EXPLAIN (FORMAT JSON) SELECT 1", 1);
     let rows = s.client.simple_query(&sql).await?;
@@ -666,7 +685,7 @@ fn dialect(s: &Session) -> AppResult<Dialect> {
     match s {
         Session::Pg(_) => Ok(Dialect::Pg),
         Session::My(m) => Ok(Dialect::My { backslash: m.backslash_escapes() }),
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -707,7 +726,7 @@ pub async fn edit_apply(
     let r = match &*s {
         Session::Pg(p) => edit::apply_pg(&p.client, &stmts).await,
         Session::My(m) => m.apply_edits(&stmts).await,
-        Session::Redis(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
     };
     Ok(match r {
         Ok(counts) => ApplyResult::Ok { counts },
@@ -728,7 +747,7 @@ pub async fn table_design(
     match &*s {
         Session::Pg(p) => pg_meta::table_design(&p.client, &schema, table.as_deref()).await,
         Session::My(m) => mysql::table_design(m, &schema, table.as_deref()).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -747,7 +766,7 @@ pub async fn ddl_apply(state: State<'_, AppState>, conn_id: String, database: Op
             edit::apply_pg(&p.client, &st).await.map(|counts| counts.iter().map(|_| 0).collect())
         }
         Session::My(m) => m.apply_ddl(&stmts).await.map(|()| vec![0; stmts.len()]),
-        Session::Redis(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
     };
     Ok(match r {
         Ok(counts) => ApplyResult::Ok { counts },
@@ -755,10 +774,31 @@ pub async fn ddl_apply(state: State<'_, AppState>, conn_id: String, database: Op
     })
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryReport {
+    #[serde(flatten)]
+    pub process: crate::mem::AppMemory,
+    /// 缓存的查询结果（估算，算在主进程里）
+    pub results: u64,
+    pub result_sets: u32,
+    /// 有活动会话的连接个数
+    pub connections: u32,
+}
+
 /// 客户端内存占用：主进程加 WebView 进程，状态栏右下角显示
 #[tauri::command]
-pub async fn app_memory() -> AppResult<crate::mem::AppMemory> {
-    tokio::task::spawn_blocking(crate::mem::read).await.map_err(|e| AppError::Io(e.to_string()))
+pub async fn app_memory(state: State<'_, AppState>) -> AppResult<MemoryReport> {
+    let process = tokio::task::spawn_blocking(crate::mem::read).await.map_err(|e| AppError::Io(e.to_string()))?;
+    let (result_sets, results) = state.results.usage();
+    let connections = {
+        let sessions = state.sessions.lock();
+        let mut ids: Vec<&str> = sessions.keys().filter_map(|k| k.split(SEP).next()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len() as u32
+    };
+    Ok(MemoryReport { process, results, result_sets, connections })
 }
 
 // ---------------- 导出 ----------------
@@ -798,7 +838,7 @@ fn table_sql(s: &Session, schema: &str, table: &str, filters: &[pg_meta::Filter]
     match s {
         Session::Pg(_) => Ok(pg_meta::browse_sql(&req)),
         Session::My(m) => Ok(mysql::browse_sql(&req, m.backslash_escapes())),
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -812,7 +852,7 @@ async fn stream_table(
     match s {
         Session::Pg(p) => pg::stream_rows(p, sql, on_columns, on_row).await,
         Session::My(m) => mysql::stream_rows(m, sql, on_columns, on_row).await,
-        Session::Redis(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
 
@@ -1092,4 +1132,90 @@ pub fn reveal_path(path: String) -> AppResult<()> {
         .arg(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new("/")))
         .spawn();
     r.map(|_| ()).map_err(|e| AppError::Io(e.to_string()))
+}
+
+// ---------------- MongoDB ----------------
+// 一个连接只有一个 Client（驱动内部是连接池），所以都用元数据会话，库名作为参数传给每个命令。
+
+async fn mongo_session(state: &AppState, conn_id: &str) -> AppResult<Arc<Session>> {
+    let (s, _) = state.session(conn_id, None, Purpose::Meta).await?;
+    s.mongo()?;
+    Ok(s)
+}
+
+#[tauri::command]
+pub async fn mongo_overview(state: State<'_, AppState>, conn_id: String) -> AppResult<mongo::Topology> {
+    let s = mongo_session(&state, &conn_id).await?;
+    Ok(s.mongo()?.topology.clone())
+}
+
+#[tauri::command]
+pub async fn mongo_databases(state: State<'_, AppState>, conn_id: String) -> AppResult<Vec<mongo::DbInfo>> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::databases(s.mongo()?).await
+}
+
+#[tauri::command]
+pub async fn mongo_collections(state: State<'_, AppState>, conn_id: String, database: String) -> AppResult<Vec<mongo::CollInfo>> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::collections(s.mongo()?, &database).await
+}
+
+#[tauri::command]
+pub async fn mongo_stats(state: State<'_, AppState>, conn_id: String, database: String, collection: String) -> AppResult<mongo::CollStats> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::stats(s.mongo()?, &database, &collection).await
+}
+
+#[tauri::command]
+pub async fn mongo_find(
+    state: State<'_, AppState>,
+    conn_id: String,
+    database: String,
+    collection: String,
+    request: mongo::FindRequest,
+) -> AppResult<mongo::FindResult> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::find(s.mongo()?, &database, &collection, request).await
+}
+
+#[tauri::command]
+pub async fn mongo_update(
+    state: State<'_, AppState>,
+    conn_id: String,
+    database: String,
+    collection: String,
+    id: serde_json::Value,
+    update: serde_json::Value,
+) -> AppResult<mongo::UpdateOutcome> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::update_one(s.mongo()?, &database, &collection, id, update).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn mongo_aggregate(
+    state: State<'_, AppState>,
+    conn_id: String,
+    database: String,
+    collection: String,
+    stages: Vec<mongo::AggStage>,
+    selected: usize,
+    sample: u32,
+    limit: u32,
+) -> AppResult<mongo::AggPreview> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::aggregate(s.mongo()?, &database, &collection, stages, selected, sample, limit).await
+}
+
+#[tauri::command]
+pub async fn mongo_indexes(state: State<'_, AppState>, conn_id: String, database: String, collection: String) -> AppResult<Vec<mongo::IndexInfo>> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::indexes(s.mongo()?, &database, &collection).await
+}
+
+#[tauri::command]
+pub async fn mongo_schema(state: State<'_, AppState>, conn_id: String, database: String, collection: String, sample: u32) -> AppResult<mongo::SchemaResult> {
+    let s = mongo_session(&state, &conn_id).await?;
+    mongo::schema(s.mongo()?, &database, &collection, sample).await
 }

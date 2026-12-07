@@ -4,6 +4,7 @@ import { useLocale, type Locale } from "@/i18n";
 import { usePalette, type Palette } from "@/theme/theme";
 import { RowCache } from "./rowCache";
 import { ROW_PAD, monoFamily, useAppearance } from "@/settings/appearance";
+import { isImeKey } from "@/lib/utils";
 
 // 尺寸与设计稿结果表一致：默认等宽 12.5px（代码字号 - 1），单元格上下 7px、左右 12px 内边距；
 // 字号、字体和行高（紧凑 / 标准 / 宽松）来自外观设置
@@ -242,19 +243,32 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     const w = sc.clientWidth;
     const h = sc.clientHeight;
     const dpr = window.devicePixelRatio || 1;
+    // 画布要落在整数物理像素上：上方的工具栏行高常带小数（12.5px 字号 × 行高），
+    // 画布左上角落在半个物理像素时，WebKit 合成时会插值，整张表看起来发虚
+    // Retina（2 倍）和普通屏（1 倍）都按当时的像素比算；往左上挪不到一个物理像素，表格内容看不出位移
+    const box = sc.getBoundingClientRect();
+    const fx = (box.left * dpr) % 1;
+    const fy = (box.top * dpr) % 1;
+    const shift = fx || fy ? `translate(${-fx / dpr}px, ${-fy / dpr}px)` : "";
+    if (cv.style.transform !== shift) cv.style.transform = shift;
     if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
       cv.width = Math.round(w * dpr);
       cv.height = Math.round(h * dpr);
-      cv.style.width = `${w}px`;
-      cv.style.height = `${h}px`;
+      cv.style.width = `${cv.width / dpr}px`;
+      cv.style.height = `${cv.height / dpr}px`;
     }
     const ctx = cv.getContext("2d")!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = palette.bg;
     ctx.fillRect(0, 0, w, h);
-    ctx.textBaseline = "middle";
     ctx.font = FONT;
-    const charW = ctx.measureText("0").width;
+    const zero = ctx.measureText("0");
+    const charW = zero.width;
+    // 文字基线对齐到物理像素：用 middle 基线时，行高为奇数或滚动到半像素，字形会落在半个像素上，普通屏上尤其发虚。
+    // 让数字（≈ 大写字母高度）在行内垂直居中
+    ctx.textBaseline = "alphabetic";
+    const asc = zero.actualBoundingBoxAscent || fontPx * 0.73;
+    const mid = (top: number, height: number) => Math.round((top + (height + asc) / 2) * dpr) / dpr;
 
     const sx = sc.scrollLeft;
     const sy = sc.scrollTop;
@@ -281,7 +295,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
         ctx.font = `${fontPx + 1.5}px -apple-system, "Segoe UI", sans-serif`;
         ctx.textAlign = "center";
         ctx.fillStyle = isDel ? palette.ac : palette.mu;
-        ctx.fillText(isDel ? "↺" : "×", GUTTER / 2 - sx, y + ROW_H / 2);
+        ctx.fillText(isDel ? "↺" : "×", GUTTER / 2 - sx, mid(y, ROW_H));
         ctx.textAlign = "left";
         ctx.fillStyle = palette.line;
         ctx.fillRect(0 - sx, y + ROW_H - 1, GUTTER, 1);
@@ -325,9 +339,9 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
         text = fit(ctx, text, cw - PAD * 2, charW);
         const tw = isDel ? ctx.measureText(text).width : 0;
         const tx0 = st.right && !italic ? x + cw - PAD - ctx.measureText(text).width : x + PAD;
-        ctx.fillText(text, tx0, y + ROW_H / 2);
+        ctx.fillText(text, tx0, mid(y, ROW_H));
         if (isDel && text) {
-          ctx.fillRect(tx0, Math.round(y + ROW_H / 2), tw, 1);
+          ctx.fillRect(tx0, Math.round((mid(y, ROW_H) - asc / 2) * dpr) / dpr, tw, 1);
         }
       }
       if (edit) {
@@ -366,15 +380,15 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
       const tx0 = right ? x + cw - PAD - nameW - typeW - arrowW : x + PAD;
       ctx.font = FONT;
       ctx.fillStyle = sorted ? palette.tx : palette.mu;
-      ctx.fillText(name, tx0, HEAD_H / 2);
+      ctx.fillText(name, tx0, mid(0, HEAD_H));
       ctx.font = FONT_TYPE;
       if (typeText) {
         ctx.fillStyle = palette.gutter;
-        ctx.fillText(typeText, tx0 + nameW, HEAD_H / 2 + 0.5);
+        ctx.fillText(typeText, tx0 + nameW, mid(0, HEAD_H));
       }
       if (arrow) {
         ctx.fillStyle = palette.tx;
-        ctx.fillText(arrow, tx0 + nameW + typeW, HEAD_H / 2);
+        ctx.fillText(arrow, tx0 + nameW + typeW, mid(0, HEAD_H));
       }
       ctx.fillStyle = palette.bd;
       ctx.fillRect(x + cw - 1, 8, 1, HEAD_H - 16);
@@ -391,6 +405,22 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     const ro = new ResizeObserver(() => requestDraw());
     ro.observe(sc);
     return () => ro.disconnect();
+  }, [requestDraw]);
+
+  // 窗口拖到另一块屏幕（Retina ↔ 普通屏）时像素比会变，要按新的像素比重画
+  useEffect(() => {
+    let mq: MediaQueryList | null = null;
+    const watch = () => {
+      mq?.removeEventListener("change", onChange);
+      mq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      mq.addEventListener("change", onChange);
+    };
+    const onChange = () => {
+      watch();
+      requestDraw();
+    };
+    watch();
+    return () => mq?.removeEventListener("change", onChange);
   }, [requestDraw]);
 
   // ---- 交互：选择单元格、拖动调整列宽、键盘移动、⌘C 复制、编辑 ----
@@ -593,7 +623,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
   };
 
   const onInputKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (isImeKey(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

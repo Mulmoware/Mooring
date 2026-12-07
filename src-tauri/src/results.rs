@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -34,6 +35,14 @@ pub struct ResultSet {
     pub id: String,
     columns: RwLock<Vec<Column>>,
     rows: RwLock<Vec<Row>>,
+    /// 估算的内存占用（行和单元格的指针 + 文本长度），状态栏的内存明细用
+    bytes: AtomicU64,
+}
+
+/// 一行大约占多少字节：行本身的胖指针，每个单元格的 Option<Box<str>>，再加上文本
+fn row_bytes(r: &Row) -> u64 {
+    let cells = std::mem::size_of::<Row>() + r.len() * std::mem::size_of::<Option<Box<str>>>();
+    (cells + r.iter().map(|c| c.as_ref().map_or(0, |s| s.len())).sum::<usize>()) as u64
 }
 
 impl ResultSet {
@@ -42,6 +51,7 @@ impl ResultSet {
             id: uuid::Uuid::new_v4().to_string(),
             columns: RwLock::new(Vec::new()),
             rows: RwLock::new(Vec::new()),
+            bytes: AtomicU64::new(0),
         }
     }
 
@@ -51,6 +61,7 @@ impl ResultSet {
 
     pub fn append(&self, mut batch: Vec<Row>) {
         if !batch.is_empty() {
+            self.bytes.fetch_add(batch.iter().map(row_bytes).sum(), Ordering::Relaxed);
             self.rows.write().append(&mut batch);
         }
     }
@@ -127,6 +138,12 @@ impl ResultStore {
 
     pub fn remove(&self, id: &str) {
         self.map.lock().remove(id);
+    }
+
+    /// 缓存着的结果集个数和估算的总字节数
+    pub fn usage(&self) -> (u32, u64) {
+        let map = self.map.lock();
+        (map.len() as u32, map.values().map(|r| r.bytes.load(Ordering::Relaxed)).sum())
     }
 }
 

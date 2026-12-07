@@ -352,6 +352,33 @@ function GeneralPane() {
           {cleared && <span className="text-xs text-mu">{t("settings.historyCleared")}</span>}
         </div>
       </section>
+      <section className="flex flex-col gap-2.5">
+        <h2 className={H2}>{t("settings.writes")}</h2>
+        <Check
+          on={g.confirmWrites}
+          onChange={() => setGeneral({ confirmWrites: !g.confirmWrites })}
+          label={t("settings.confirmWrites")}
+          hint={t("settings.confirmWritesHint")}
+        />
+      </section>
+      <section className="flex flex-col gap-2.5">
+        <h2 className={H2}>{t("settings.memory")}</h2>
+        <label className="flex items-center gap-3">
+          <span className={LABEL}>{t("settings.memoryAlert")}</span>
+          <select
+            value={g.memoryAlertMb}
+            onChange={(e) => setGeneral({ memoryAlertMb: Number(e.target.value) })}
+            className={cn(SELECT, "w-[140px]")}
+          >
+            {[0, 300, 500, 1000, 2000].map((n) => (
+              <option key={n} value={n}>
+                {n ? `${n} MB` : t("settings.memoryAlertOff")}
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="text-xs text-mu">{t("settings.memoryAlertHint")}</span>
+      </section>
     </div>
   );
 }

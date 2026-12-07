@@ -41,6 +41,7 @@
   --cm: #6f685c;
   --zebra: #f5f0e6;
   --nul: #857d70;
+  --key: #4d5b70; /* MongoDB 文档的字段名 */
   /* 表数据编辑：已修改的格、待删除的行、新增的行、有未提交修改时的底栏 */
   --mod: #f5e9c8;
   --del: #f3ddd5;
@@ -81,6 +82,7 @@
   --cm: #968e7e;
   --zebra: #2c2b28;
   --nul: #8c8576;
+  --key: #b8c4d6;
   --mod: #463e27;
   --del: #47302a;
   --add: #33402b;
@@ -233,6 +235,7 @@
   --color-add: var(--add);
   --color-bar: var(--bar);
   --color-nul: var(--nul);
+  --color-key: var(--key);
   --color-chrome: var(--chrome-bg);
   --color-chrome-line: var(--chrome-line);
   --color-dlg: var(--dlg-bg);

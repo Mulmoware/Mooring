@@ -629,6 +629,8 @@ mod tests {
             max_rows: 1000,
             read_only: true,
             params: vec![],
+            srv: false,
+            confirm_writes: None,
         };
         let s = connect(&cfg, None).await.unwrap();
         println!("{}", s.server_version);

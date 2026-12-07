@@ -12,6 +12,9 @@ const DICTS: Record<Locale, Dict> = { "zh-Hans": zhHans, "zh-Hant": zhHant, en }
 const HTML_LANG: Record<Locale, string> = { "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", en: "en" };
 const KEY = "mooring.locale";
 
+/** 某个词条在所有界面语言里的文字（比如“默认”分组在不同语言下建出来的名字） */
+export const allTranslations = (key: MessageKey): string[] => LOCALES.map((l) => DICTS[l][key]);
+
 /** 跟随系统：zh-TW / zh-HK / zh-MO / zh-Hant → 繁体；其他 zh → 简体；其余 → 英文 */
 export function detectLocale(langs: readonly string[] = navigator.languages): Locale {
   for (const raw of langs) {

@@ -14,6 +14,7 @@ mod menu;
 mod mysql;
 mod pg;
 mod pg_meta;
+mod mongo;
 mod redis_kv;
 mod results;
 mod secret;
@@ -81,6 +82,15 @@ pub fn run() {
             commands::redis_read,
             commands::redis_command,
             commands::redis_edit,
+            commands::mongo_overview,
+            commands::mongo_databases,
+            commands::mongo_collections,
+            commands::mongo_stats,
+            commands::mongo_find,
+            commands::mongo_update,
+            commands::mongo_aggregate,
+            commands::mongo_indexes,
+            commands::mongo_schema,
             commands::save_text_file,
             commands::history_add,
             commands::history_list,

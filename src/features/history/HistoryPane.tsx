@@ -5,9 +5,11 @@ import { ENV_COLOR } from "@/lib/env";
 import { formatInt } from "@/lib/format";
 import { highlight } from "@/lib/sqlHighlight";
 import type { HistoryEntry, HistoryFilter, HistoryPage } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { insertIntoEditor } from "@/features/editor/SqlEditor";
 import { prefillRedisConsole } from "@/features/redis/RedisPane";
+import { parseFindCommand } from "@/features/mongo/shell";
+import { prefillMongoQuery } from "@/features/mongo/state";
 import { CopyButton } from "@/features/table/StructureViews";
 import { useGeneral } from "@/settings/general";
 import { actions, getState, useStore } from "@/store";
@@ -24,8 +26,9 @@ function fmtMs(ms: number) {
 function metaText(e: HistoryEntry, t: T, locale: Locale) {
   const ms = fmtMs(e.elapsedMs);
   if (e.status === "cancel") return t("history.cancelled", { s: (e.elapsedMs / 1000).toFixed(1) });
-  if (e.status === "ok" && e.rows != null) return t("result.rows", { n: formatInt(e.rows, locale), ms });
-  if (e.status === "ok" && e.affected != null) return t("history.affected", { n: formatInt(e.affected, locale), ms });
+  const mongo = e.engine === "mongo";
+  if (e.status === "ok" && e.rows != null) return t(mongo ? "history.docs" : "result.rows", { n: formatInt(e.rows, locale), ms });
+  if (e.status === "ok" && e.affected != null) return t(mongo ? "history.docsModified" : "history.affected", { n: formatInt(e.affected, locale), ms });
   return t("result.ms", { ms });
 }
 
@@ -105,6 +108,7 @@ export function HistoryPane() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isImeKey(e)) return;
       if (e.key === "Escape" && !connMenu) {
         if (document.activeElement === searchRef.current && q) setQ("");
         else actions.closeHistory();
@@ -122,6 +126,7 @@ export function HistoryPane() {
   };
 
   const onListKey = (e: React.KeyboardEvent) => {
+    if (isImeKey(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       move(e.key === "ArrowDown" ? 1 : -1);
@@ -284,11 +289,39 @@ function HistoryRow({ e, on, onPick }: { e: HistoryEntry; on: boolean; onPick: (
   );
 }
 
-/** 在新标签打开：SQL 开查询标签；Redis 命令填进该连接 Redis 标签的命令行 */
+/** MongoDB 历史里的集合名：db.devices.… 或 db.getCollection("x").… */
+function mongoColl(cmd: string): string | null {
+  const m = /^\s*db\.(?:getCollection\(\s*"((?:[^"\\]|\\.)*)"\s*\)|([A-Za-z_$][\w$]*))\./.exec(cmd);
+  if (!m) return null;
+  if (m[2]) return m[2];
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return null;
+  }
+}
+
+/** 在新标签打开：SQL 开查询标签；Redis 命令填进该连接 Redis 标签的命令行；MongoDB 查询打开集合并填好条件 */
 function openEntry(e: HistoryEntry) {
   const conn = getState().conns.find((c) => c.id === e.connId);
   if (!conn) return;
-  if (conn.engine === "redis") {
+  if (conn.engine === "mongo") {
+    const find = parseFindCommand(e.sql);
+    const coll = find?.collection ?? mongoColl(e.sql);
+    if (!e.database || !coll) {
+      actions.openQueryTab(conn.id);
+      return;
+    }
+    const tabId = actions.openCollection(conn.id, e.database, coll, "docs");
+    if (find) {
+      prefillMongoQuery(tabId, e.database, coll, {
+        filter: find.filter,
+        projection: find.projection,
+        sort: find.sort,
+        limit: find.limit === null ? "" : String(find.limit),
+      });
+    }
+  } else if (conn.engine === "redis") {
     prefillRedisConsole(conn.id, e.sql);
     actions.openQueryTab(conn.id);
   } else {
@@ -304,9 +337,10 @@ function Detail({ e, onChanged, onDeleted }: { e: HistoryEntry; onChanged: () =>
   const target = useStore((s) => {
     const tab = s.tabs.find((x) => x.id === s.activeTabId);
     const engine = tab && s.conns.find((c) => c.id === tab.connId)?.engine;
-    return tab && !tab.table && !tab.designer && engine !== "redis" ? tab : null;
+    return tab && !tab.table && !tab.designer && engine !== "redis" && engine !== "mongo" ? tab : null;
   });
   const redis = e.engine === "redis";
+  const mongo = e.engine === "mongo";
 
   const insert = () => {
     if (!target) return;
@@ -340,7 +374,7 @@ function Detail({ e, onChanged, onDeleted }: { e: HistoryEntry; onChanged: () =>
         {e.sql.split("\n").map((line, i) => (
           <div key={i} className="flex whitespace-pre">
             <span className="w-10 shrink-0 pr-3.5 text-right text-gutter select-none">{i + 1}</span>
-            <span>{redis ? <RedisLine line={line} /> : highlight(line)}</span>
+            <span>{redis ? <RedisLine line={line} /> : mongo ? line : highlight(line)}</span>
           </div>
         ))}
       </div>
@@ -359,7 +393,7 @@ function Detail({ e, onChanged, onDeleted }: { e: HistoryEntry; onChanged: () =>
         >
           {t("history.open")}
         </button>
-        {!redis && (
+        {!redis && !mongo && (
           <button type="button" disabled={!target} title={target ? undefined : t("history.insertNone")} onClick={insert} className={BTN}>
             {t("history.insert")}
           </button>

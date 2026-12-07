@@ -7,30 +7,33 @@ import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { api, toAppError } from "@/lib/api";
 import { useT, type T } from "@/i18n";
 import { errorText } from "@/lib/errors";
 import { ENV_COLOR, ENV_ORDER, envHint, envLabel } from "@/lib/env";
-import type { ConnectionConfig, Engine, Env, SslMode } from "@/lib/types";
-import { serverLabel } from "@/lib/engine";
+import type { ConnectionConfig, ConnectionInfo, Engine, Env, SslMode } from "@/lib/types";
+import { mongoTopoLabel, serverLabel } from "@/lib/engine";
+import { useGeneral } from "@/settings/general";
 import { EngineIcon } from "@/components/EngineIcon";
 import { actions, useStore } from "@/store";
-import { DEFAULT_PORT, PARAM_NOTE, buildUri, parseUri, type ParsedUri } from "./uri";
+import { DEFAULT_PORT, PARAM_NOTE, buildUri, getParam, parseUri, setParam, type ParsedUri } from "./uri";
 
-const KINDS: { id: Engine | "mongo"; label: string; enabled: boolean }[] = [
-  { id: "postgres", label: "PostgreSQL", enabled: true },
-  { id: "mysql", label: "MySQL", enabled: true },
-  { id: "redis", label: "Redis / Valkey", enabled: true },
-  { id: "mongo", label: "MongoDB", enabled: false },
+const KINDS: { id: Engine; label: string }[] = [
+  { id: "postgres", label: "PostgreSQL" },
+  { id: "mysql", label: "MySQL" },
+  { id: "redis", label: "Redis / Valkey" },
+  { id: "mongo", label: "MongoDB" },
 ];
 
-/** 切换数据库类型时，还是上一种类型默认值的字段换成新类型的默认值 */
-const DEFAULTS: Record<Engine, { user: string; database: string; sslMode: SslMode }> = {
-  postgres: { user: "postgres", database: "postgres", sslMode: "prefer" },
-  mysql: { user: "root", database: "", sslMode: "disable" },
-  redis: { user: "", database: "0", sslMode: "disable" },
-};
+/** 生产、预发布默认二次确认写操作 */
+const confirmDefault = (env: Env) => env === "prod" || env === "pre";
+
+/** 各类型默认的 SSL 模式；切换类型时，还是上一种默认值的话换成新类型的 */
+const SSL_DEFAULT: Record<Engine, SslMode> = { postgres: "prefer", mysql: "disable", redis: "disable", mongo: "disable" };
+
+/** 用户名只给提示，不预填 */
+const USER_PH: Partial<Record<Engine, string>> = { postgres: "postgres", mysql: "root", redis: "default" };
 
 const NEW_GROUP = "__new__";
 
@@ -52,6 +55,11 @@ interface Form {
   readOnly: boolean;
   readOnlyTouched: boolean;
   params: [string, string][];
+  /** MongoDB：SRV 地址 */
+  srv: boolean;
+  confirmWrites: boolean;
+  /** 用户自己动过确认开关；没动过时跟着环境走 */
+  confirmTouched: boolean;
 }
 
 const initialForm = (groups: string[], t: T): Form => ({
@@ -62,9 +70,9 @@ const initialForm = (groups: string[], t: T): Form => ({
   env: "local",
   host: "localhost",
   port: "5432",
-  user: "postgres",
+  user: "",
   password: "",
-  database: "postgres",
+  database: "",
   sslMode: "prefer",
   connectTimeout: "10",
   queryTimeout: "30",
@@ -72,6 +80,33 @@ const initialForm = (groups: string[], t: T): Form => ({
   readOnly: false,
   readOnlyTouched: false,
   params: [],
+  srv: false,
+  confirmWrites: false,
+  confirmTouched: false,
+});
+
+/** 编辑已有连接：密码留空表示不改 */
+const formOf = (c: ConnectionInfo): Form => ({
+  engine: c.engine ?? "postgres",
+  name: c.name,
+  group: c.group,
+  newGroup: "",
+  env: c.env,
+  host: c.host,
+  port: String(c.port),
+  user: c.user,
+  password: "",
+  database: c.database,
+  sslMode: c.sslMode,
+  connectTimeout: String(c.connectTimeout),
+  queryTimeout: String(c.queryTimeout),
+  maxRows: String(c.maxRows),
+  readOnly: c.readOnly,
+  readOnlyTouched: true,
+  params: c.params,
+  srv: !!c.srv,
+  confirmWrites: c.confirmWrites ?? confirmDefault(c.env),
+  confirmTouched: c.confirmWrites != null,
 });
 
 type TestState = { kind: "idle" } | { kind: "busy" } | { kind: "ok"; text: string } | { kind: "err"; text: string };
@@ -89,9 +124,16 @@ function DialogBody() {
   const t = useT();
   const storeGroups = useStore((s) => s.groups);
   const presetGroup = useStore((s) => s.dialog.group);
-  const groups = useMemo(() => (storeGroups.length ? storeGroups : [t("group.default")]), [storeGroups, t]);
+  const editing = useStore((s) => (s.dialog.editId ? s.conns.find((c) => c.id === s.dialog.editId) : undefined));
+  const confirmAll = useGeneral().confirmWrites;
+  const groups = useMemo(() => {
+    const list = storeGroups.length ? storeGroups : [t("group.default")];
+    return editing && !list.includes(editing.group) ? [...list, editing.group] : list;
+  }, [storeGroups, t, editing]);
 
-  const [form, setForm] = useState<Form>(() => ({ ...initialForm(groups, t), group: presetGroup ?? groups[0] }));
+  const [form, setForm] = useState<Form>(() =>
+    editing ? formOf(editing) : { ...initialForm(groups, t), group: presetGroup ?? groups[0] },
+  );
   const [tab, setTab] = useState("basic");
   const [inputMode, setInputMode] = useState<"form" | "uri">("form");
   const [uri, setUri] = useState("");
@@ -102,8 +144,9 @@ function DialogBody() {
   const up = (patch: Partial<Form>) => {
     setForm((f) => {
       const next = { ...f, ...patch };
-      // 生产环境默认只读，除非用户自己改过开关
+      // 生产环境默认只读、生产和预发布默认确认写操作，除非用户自己改过开关
       if (patch.env && !f.readOnlyTouched) next.readOnly = patch.env === "prod";
+      if (patch.env && !f.confirmTouched) next.confirmWrites = confirmDefault(patch.env);
       return next;
     });
     setTest({ kind: "idle" });
@@ -112,16 +155,12 @@ function DialogBody() {
 
   const pickEngine = (engine: Engine) => {
     if (engine === form.engine) return;
-    const from = DEFAULTS[form.engine];
-    const to = DEFAULTS[engine];
-    const keep = <K extends "user" | "database" | "sslMode">(k: K) => (form[k] === from[k] ? to[k] : form[k]);
     up({
       engine,
       port: !form.port || Number(form.port) === DEFAULT_PORT[form.engine] ? String(DEFAULT_PORT[engine]) : form.port,
-      user: keep("user"),
-      database: keep("database"),
-      sslMode: keep("sslMode"),
+      sslMode: form.sslMode === SSL_DEFAULT[form.engine] ? SSL_DEFAULT[engine] : form.sslMode,
       params: [],
+      srv: false,
     });
     if (inputMode === "uri") setUri("");
   };
@@ -130,7 +169,7 @@ function DialogBody() {
     setUri(
       buildUri({
         engine: form.engine, host: form.host, port: Number(form.port) || DEFAULT_PORT[form.engine], user: form.user,
-        password: form.password, database: form.database, sslMode: form.sslMode, params: form.params,
+        password: form.password, database: form.database, sslMode: form.sslMode, params: form.params, srv: form.srv,
       }),
     );
     setInputMode("uri");
@@ -148,14 +187,15 @@ function DialogBody() {
       up({
         engine: v.engine, host: v.host, port: String(v.port ?? DEFAULT_PORT[v.engine]), user: v.user, database: v.database,
         ...(v.password !== null ? { password: v.password } : {}),
-        sslMode: v.sslMode ?? DEFAULTS[v.engine].sslMode,
+        sslMode: v.sslMode ?? SSL_DEFAULT[v.engine],
         params: v.params,
+        srv: v.srv,
       });
     }
   };
 
   const toConfig = (): ConnectionConfig => ({
-    id: "",
+    id: editing?.id ?? "",
     engine: form.engine,
     name: form.name.trim() || (form.engine === "redis" ? form.host : form.database || form.host),
     group: form.group === NEW_GROUP ? form.newGroup.trim() || t("group.default") : form.group,
@@ -170,13 +210,18 @@ function DialogBody() {
     maxRows: Number(form.maxRows) || 1000,
     readOnly: form.readOnly,
     params: form.params,
+    ...(form.engine === "mongo" ? { srv: form.srv } : {}),
+    confirmWrites: form.confirmTouched ? form.confirmWrites : null,
   });
+  // 编辑时密码留空：沿用钥匙串里的
+  const passwordInput = () => (editing && !form.password ? undefined : form.password);
 
   const runTest = async () => {
     setTest({ kind: "busy" });
     try {
-      const r = await api.testConnection({ config: toConfig(), password: form.password });
-      setTest({ kind: "ok", text: t("dlg.testOk", { ms: r.elapsedMs, version: serverLabel(form.engine, r.serverVersion) }) });
+      const r = await api.testConnection({ config: toConfig(), password: passwordInput() });
+      const version = serverLabel(form.engine, r.serverVersion) + (r.topology ? " · " + mongoTopoLabel(r.topology, t) : "");
+      setTest({ kind: "ok", text: t("dlg.testOk", { ms: r.elapsedMs, version }) });
     } catch (e) {
       setTest({ kind: "err", text: errorText(toAppError(e), t) });
     }
@@ -185,7 +230,7 @@ function DialogBody() {
   const save = async () => {
     setSaving(true);
     try {
-      await actions.saveAndConnect({ config: toConfig(), password: form.password });
+      await actions.saveAndConnect({ config: toConfig(), password: passwordInput() });
     } catch (e) {
       setSaveError(errorText(toAppError(e), t));
     } finally {
@@ -196,7 +241,25 @@ function DialogBody() {
   const inputCls =
     "h-[34px] rounded-lg border-bd bg-bg dark:bg-bg px-2.5 font-mono text-[12.5px] md:text-[12.5px] shadow-none text-tx";
 
-  const field = (id: keyof Form, label: string, span: number, opts: { type?: string; note?: string; ph?: string } = {}) => (
+  /** MongoDB 的认证库、读偏好存在 URI 参数里 */
+  const paramField = (key: string, label: string, span: number, ph: string) => (
+    <div className="flex flex-col gap-1.5" style={{ gridColumn: `span ${span}` }}>
+      <label htmlFor={`f-p-${key}`} className="text-xs text-mu">
+        {label}
+      </label>
+      <Input
+        id={`f-p-${key}`}
+        value={getParam(form.params, key)}
+        placeholder={ph}
+        spellCheck={false}
+        autoComplete="off"
+        onChange={(e) => up({ params: setParam(form.params, key, e.target.value) })}
+        className={inputCls}
+      />
+    </div>
+  );
+
+  const field = (id: keyof Form, label: string, span: number, opts: { type?: string; note?: string; ph?: string; disabled?: boolean } = {}) => (
     <div className="flex flex-col gap-1.5" style={{ gridColumn: `span ${span}` }}>
       <label htmlFor={`f-${id}`} className="text-xs text-mu">
         {label}
@@ -206,10 +269,11 @@ function DialogBody() {
         type={opts.type ?? "text"}
         value={form[id] as string}
         placeholder={opts.ph}
+        disabled={opts.disabled}
         spellCheck={false}
         autoComplete="off"
         onChange={(e) => up({ [id]: e.target.value } as Partial<Form>)}
-        className={inputCls}
+        className={cn(inputCls, opts.disabled && "opacity-50")}
       />
       {opts.note && <span className="text-[11px] text-mu">{opts.note}</span>}
     </div>
@@ -244,7 +308,7 @@ function DialogBody() {
       className="flex h-[700px] max-h-[calc(100vh-40px)] w-[860px] max-w-[calc(100vw-40px)] flex-col gap-0 overflow-hidden rounded-[14px] border-bd bg-dlg p-0 text-[13px] text-tx shadow-[0_30px_80px_rgba(0,0,0,.35)] sm:max-w-[860px]"
     >
       <div className="flex h-14 shrink-0 items-center border-b border-bd px-5">
-        <DialogTitle className="m-0 text-base font-semibold">{t("dlg.title")}</DialogTitle>
+        <DialogTitle className="m-0 text-base font-semibold">{editing ? t("dlg.editTitle") : t("dlg.title")}</DialogTitle>
         <DialogDescription className="sr-only">{t("dlg.description")}</DialogDescription>
         <div className="flex-1" />
         <DialogPrimitive.Close aria-label={t("dlg.close")} className="flex size-[30px] items-center justify-center rounded-lg text-mu hover:bg-side">
@@ -261,26 +325,18 @@ function DialogBody() {
               <button
                 key={k.id}
                 type="button"
-                disabled={!k.enabled}
+                // 编辑已有连接时不能换数据库类型
+                disabled={!!editing && !on}
                 aria-pressed={on}
-                onClick={() => k.id !== "mongo" && pickEngine(k.id)}
+                onClick={() => pickEngine(k.id)}
                 className={cn(
                   "flex h-10 items-center gap-2.5 rounded-lg border px-2.5 text-left text-tx",
                   on ? "border-bd bg-surf" : "border-transparent bg-transparent",
-                  !k.enabled && "opacity-55",
+                  !!editing && !on && "opacity-55",
                 )}
               >
-                {k.id === "mongo" ? (
-                  <span className="flex h-[22px] w-[26px] items-center justify-center rounded-md bg-ac font-mono text-[10px] font-semibold text-surf">
-                    Mg
-                  </span>
-                ) : (
-                  <EngineIcon engine={k.id} size="md" />
-                )}
-                <span className="flex flex-col leading-tight">
-                  {k.label}
-                  {!k.enabled && <span className="text-[10.5px] text-mu">{t("dlg.soon")}</span>}
-                </span>
+                <EngineIcon engine={k.id} size="md" />
+                <span className="leading-tight">{k.label}</span>
               </button>
             );
           })}
@@ -316,7 +372,7 @@ function DialogBody() {
                   value={form.newGroup}
                   placeholder={t("dlg.newGroupPh")}
                   onChange={(e) => up({ newGroup: e.target.value })}
-                  onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), up({ group: groups[0] }))}
+                  onKeyDown={(e) => !isImeKey(e) && e.key === "Escape" && (e.stopPropagation(), up({ group: groups[0] }))}
                   className={cn(inputCls, "font-sans text-[13px] md:text-[13px]")}
                 />
               ) : (
@@ -423,17 +479,42 @@ function DialogBody() {
                 </div>
               ) : (
                 <div className="grid grid-cols-6 gap-3">
-                  {field("host", t("dlg.host"), 4)}
-                  {field("port", t("dlg.port"), 2)}
-                  {form.engine === "redis"
-                    ? field("user", t("dlg.userAcl"), 3, { ph: "default" })
-                    : field("user", t("dlg.user"), 3)}
-                  {field("password", t("dlg.password"), 3, { type: "password", note: t("dlg.passwordNote") })}
-                  {form.engine === "redis"
-                    ? field("database", t("dlg.dbIndex"), 2, { note: t("dlg.dbIndexNote") })
-                    : field("database", form.engine === "mysql" ? t("dlg.databaseOptional") : t("dlg.database"), 3)}
+                  {form.engine === "mongo" && form.srv ? (
+                    field("host", t("dlg.srvHost"), 6, { note: t("dlg.srvHostNote"), ph: "cluster0.example.mongodb.net" })
+                  ) : (
+                    <>
+                      {field("host", t("dlg.host"), 4, form.engine === "mongo" ? { note: t("dlg.hostsNote") } : {})}
+                      {field("port", t("dlg.port"), 2, { disabled: form.engine === "mongo" && form.host.includes(",") })}
+                    </>
+                  )}
+                  {field("user", form.engine === "redis" ? t("dlg.userAcl") : t("dlg.user"), 3, { ph: USER_PH[form.engine] })}
+                  {field("password", t("dlg.password"), 3, {
+                    type: "password",
+                    note: t("dlg.passwordNote"),
+                    ph: editing ? t("dlg.passwordKeep") : undefined,
+                  })}
+                  {form.engine === "mongo" ? (
+                    <>
+                      {paramField("authSource", t("dlg.authSource"), 2, "admin")}
+                      {field("database", t("dlg.defaultDb"), 2)}
+                      {paramField("readPreference", t("dlg.readPref"), 2, "primary")}
+                    </>
+                  ) : form.engine === "redis" ? (
+                    field("database", t("dlg.dbIndex"), 2, { note: t("dlg.dbIndexNote"), ph: "0" })
+                  ) : form.engine === "postgres" ? (
+                    // 不填时 PostgreSQL 连到和用户名同名的库
+                    field("database", t("dlg.databaseOptional"), 3, { note: t("dlg.pgDbNote"), ph: form.user.trim() || "postgres" })
+                  ) : (
+                    field("database", t("dlg.databaseOptional"), 3)
+                  )}
                 </div>
               )}
+              {inputMode === "form" &&
+                form.engine === "mongo" &&
+                seg(t("dlg.addrType"), [["std", t("dlg.addr.std")], ["srv", t("dlg.addr.srv")]] as ["std" | "srv", string][], form.srv ? "srv" : "std", (v) =>
+                  // SRV（Atlas）默认加密并校验证书
+                  up({ srv: v === "srv", ...(v === "srv" && form.sslMode === "disable" ? { sslMode: "verify-full" as SslMode } : {}) }),
+                )}
             </TabsContent>
 
             <TabsContent value="ssh" className="text-mu">
@@ -480,6 +561,16 @@ function DialogBody() {
                 <span>{t("dlg.readOnly")}</span>
                 <span className="text-xs text-mu">{form.env === "prod" ? t("dlg.readOnlyProd") : t("dlg.readOnlyOther")}</span>
               </label>
+              <label className="flex items-center gap-2.5">
+                <Checkbox
+                  checked={form.confirmWrites}
+                  onCheckedChange={(v) => up({ confirmWrites: v === true, confirmTouched: true })}
+                  className="border-bd data-[state=checked]:border-ac data-[state=checked]:bg-ac"
+                />
+                <span>{t("dlg.confirmWrites")}</span>
+                <span className="font-mono text-xs text-mu">{t("dlg.confirmWritesNote")}</span>
+                {!confirmAll && <span className="text-xs text-warn-text">{t("dlg.confirmWritesOff")}</span>}
+              </label>
             </TabsContent>
           </Tabs>
         </div>
@@ -512,7 +603,7 @@ function DialogBody() {
           </Button>
         </DialogPrimitive.Close>
         <Button onClick={save} disabled={saving} className="h-[34px] rounded-lg bg-ac px-4 text-[13px] font-semibold text-on-ac hover:bg-ac/90">
-          {saving ? t("dlg.saving") : t("dlg.save")}
+          {saving ? t("dlg.saving") : editing ? t("dlg.saveEdit") : t("dlg.save")}
         </Button>
       </div>
     </DialogContent>
@@ -520,14 +611,21 @@ function DialogBody() {
 }
 
 function ParsedTable({ parsed, sslMode, t }: { parsed: ParsedUri; sslMode: SslMode; t: T }) {
-  const rows: { k: string; v: string; c: string; note?: string }[] = [
-    { k: t("uri.k.scheme"), v: parsed.scheme + "://", c: "text-kw", note: serverLabel(parsed.engine, "") },
-    {
-      k: t("uri.k.host"),
-      v: `${parsed.host}:${parsed.port ?? DEFAULT_PORT[parsed.engine]}`,
+  const port = DEFAULT_PORT[parsed.engine];
+  const nodes = parsed.host.split(",");
+  const hostRows = nodes.map((h, i) => {
+    const m = /^(.*?)(?::(\d+))?$/.exec(h)!;
+    const own = m[2] ? Number(m[2]) : nodes.length === 1 ? parsed.port : null;
+    return {
+      k: nodes.length > 1 ? t("uri.k.node", { n: i + 1 }) : t("uri.k.host"),
+      v: `${m[1]}:${parsed.srv ? "—" : (own ?? port)}`,
       c: "text-tx",
-      note: parsed.port ? "" : t("uri.defaultPort", { port: DEFAULT_PORT[parsed.engine] }),
-    },
+      note: parsed.srv || own ? "" : t("uri.defaultPort", { port: String(port) }),
+    };
+  });
+  const rows: { k: string; v: string; c: string; note?: string }[] = [
+    { k: t("uri.k.scheme"), v: parsed.scheme + "://", c: "text-kw", note: parsed.srv ? t("uri.srvNote") : serverLabel(parsed.engine, "") },
+    ...hostRows,
     { k: t("uri.k.user"), v: parsed.user || t("uri.none"), c: parsed.user ? "text-tx" : "text-mu" },
     {
       k: t("uri.k.password"),

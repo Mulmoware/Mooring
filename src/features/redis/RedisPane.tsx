@@ -4,9 +4,17 @@ import { api, toAppError } from "@/lib/api";
 import { errorText } from "@/lib/errors";
 import { formatBytes } from "@/lib/format";
 import type { AppError, RedisBytes, RedisKey, RedisKeyDetail, RedisOverview } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { CopyButton } from "@/features/table/StructureViews";
 import { recordHistory, type ConnState, type Tab } from "@/store";
+import { guardWrite } from "@/features/confirm/confirm";
+import { redisWrites } from "@/lib/writes";
+
+/** 确认框里显示的命令参数：有空格、引号或为空时加引号；太长的值截断 */
+function redisArg(s: string) {
+  const v = s.length > 300 ? s.slice(0, 300) + "…" : s;
+  return v === "" || /[\s"']/.test(v) ? JSON.stringify(v) : v;
+}
 
 // ---------------- 工具 ----------------
 
@@ -263,7 +271,7 @@ export function RedisPane({ tab, conn }: { tab: Tab; conn: ConnState }) {
               spellCheck={false}
               placeholder="*"
               onChange={(e) => up({ pattern: e.target.value })}
-              onKeyDown={(e) => e.key === "Enter" && void scan(true)}
+              onKeyDown={(e) => !isImeKey(e) && e.key === "Enter" && void scan(true)}
               className="h-[34px] min-w-0 flex-1 rounded-lg border border-bd bg-surf px-3 font-mono text-[12.5px] text-tx outline-none focus:border-ac"
             />
             <select
@@ -457,6 +465,8 @@ function KeyView({
       const v = ttlEdit?.trim() ?? "";
       const seconds = v === "" || v === "-1" ? null : Math.max(1, Math.floor(Number(v)));
       if (seconds !== null && !Number.isFinite(seconds)) return;
+      const cmd = seconds === null ? `PERSIST ${redisArg(keyName)}` : `EXPIRE ${redisArg(keyName)} ${seconds}`;
+      if (!(await guardWrite(conn, t("confirm.redisEdit", { key: keyName }), cmd))) return;
       await api.redisEdit(conn.id, db, { op: "setTtl", key: keyName, seconds });
       setTtlEdit(null);
       await load();
@@ -465,6 +475,7 @@ function KeyView({
 
   const del = () =>
     act(async () => {
+      if (!(await guardWrite(conn, t("confirm.redisEdit", { key: keyName }), `DEL ${redisArg(keyName)}`))) return;
       await api.redisEdit(conn.id, db, { op: "delete", key: keyName });
       onDeleted();
     });
@@ -506,6 +517,7 @@ function KeyView({
                   placeholder={t("redis.ttlPh")}
                   onChange={(e) => setTtlEdit(e.target.value.replace(/[^\d-]/g, ""))}
                   onKeyDown={(e) => {
+                    if (isImeKey(e)) return;
                     if (e.key === "Enter") void saveTtl();
                     if (e.key === "Escape") setTtlEdit(null);
                   }}
@@ -671,6 +683,7 @@ function StringView({
 
   const save = async () => {
     if (!editable || !dirty) return;
+    if (!(await guardWrite(conn, t("confirm.redisEdit", { key: keyName }), `SET ${redisArg(keyName)} ${redisArg(draft)}${keepTtl ? " KEEPTTL" : ""}`))) return;
     setSaving(true);
     setErr(null);
     try {
@@ -798,8 +811,9 @@ function HashView({
   const [edit, setEdit] = useState<{ field: string; value: string; isNew: boolean } | null>(null);
   const [err, setErr] = useState<AppError | null>(null);
 
-  const run = async (fn: () => Promise<void>) => {
+  const run = async (fn: () => Promise<void>, cmd: string) => {
     setErr(null);
+    if (!(await guardWrite(conn, t("confirm.redisEdit", { key: keyName }), cmd))) return;
     try {
       await fn();
       setEdit(null);
@@ -811,7 +825,10 @@ function HashView({
   const save = () =>
     edit &&
     edit.field &&
-    run(() => api.redisEdit(conn.id, db, { op: "hashSet", key: keyName, field: edit.field, value: edit.value }));
+    run(
+      () => api.redisEdit(conn.id, db, { op: "hashSet", key: keyName, field: edit.field, value: edit.value }),
+      `HSET ${redisArg(keyName)} ${redisArg(edit.field)} ${redisArg(edit.value)}`,
+    );
 
   const editor = (
     <div className="contents">
@@ -831,6 +848,7 @@ function HashView({
         value={edit?.value ?? ""}
         onChange={(e) => edit && setEdit({ ...edit, value: e.target.value })}
         onKeyDown={(e) => {
+          if (isImeKey(e)) return;
           if (e.key === "Enter") void save();
           if (e.key === "Escape") setEdit(null);
         }}
@@ -873,7 +891,9 @@ function HashView({
                     <button
                       type="button"
                       className="opacity-0 group-hover:opacity-100 hover:text-prod"
-                      onClick={() => void run(() => api.redisEdit(conn.id, db, { op: "hashDel", key: keyName, field: f.text }))}
+                      onClick={() =>
+                        void run(() => api.redisEdit(conn.id, db, { op: "hashDel", key: keyName, field: f.text }), `HDEL ${redisArg(keyName)} ${redisArg(f.text)}`)
+                      }
                     >
                       {t("redis.remove")}
                     </button>
@@ -938,6 +958,7 @@ function Console({
   }, [st.console.length]);
 
   const exec = async (cmd: string) => {
+    if (redisWrites(cmd) && !(await guardWrite(conn, t("confirm.redisCmd"), cmd))) return;
     setBusy(true);
     let entry: PaneState["console"][number];
     const started = performance.now();
@@ -1012,6 +1033,7 @@ function Console({
             setPending(null);
           }}
           onKeyDown={(e) => {
+            if (isImeKey(e)) return;
             if (e.key === "Enter") submit();
             else if (e.key === "ArrowUp" && st.history.length) {
               e.preventDefault();
