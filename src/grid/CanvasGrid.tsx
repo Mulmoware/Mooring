@@ -243,14 +243,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     const w = sc.clientWidth;
     const h = sc.clientHeight;
     const dpr = window.devicePixelRatio || 1;
-    // 画布要落在整数物理像素上：上方的工具栏行高常带小数（12.5px 字号 × 行高），
-    // 画布左上角落在半个物理像素时，WebKit 合成时会插值，整张表看起来发虚
-    // Retina（2 倍）和普通屏（1 倍）都按当时的像素比算；往左上挪不到一个物理像素，表格内容看不出位移
-    const box = sc.getBoundingClientRect();
-    const fx = (box.left * dpr) % 1;
-    const fy = (box.top * dpr) % 1;
-    const shift = fx || fy ? `translate(${-fx / dpr}px, ${-fy / dpr}px)` : "";
-    if (cv.style.transform !== shift) cv.style.transform = shift;
+    // 画布按 devicePixelRatio 画到物理像素；合成时不做插值（见下方 <canvas> 的 image-rendering: pixelated）
     if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
       cv.width = Math.round(w * dpr);
       cv.height = Math.round(h * dpr);
@@ -654,7 +647,8 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
       >
         <div style={{ width: totalW, height: HEAD_H + total * ROW_H }} />
       </div>
-      <canvas ref={canvas} className="pointer-events-none absolute top-0 left-0" />
+      {/* pixelated：合成时按最近的像素取、不插值，画布和屏幕像素没对齐时字也不会被抹开 */}
+      <canvas ref={canvas} className="pointer-events-none absolute top-0 left-0 [image-rendering:pixelated]" />
       {editing && (
         <input
           ref={input}
