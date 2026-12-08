@@ -5,7 +5,7 @@
 <h1 align="center">Mooring</h1>
 
 <p align="center">
-  A calm, fast desktop client for PostgreSQL, MySQL and Redis.<br>
+  A calm, fast desktop client for PostgreSQL, MySQL, Redis and MongoDB.<br>
   Free to use, open source under Apache-2.0.
 </p>
 
@@ -21,10 +21,13 @@ Mooring is a native desktop database client built with Rust and Tauri. Query res
 
 **Databases**
 
-- PostgreSQL, MySQL / MariaDB, Redis / Valkey
+- PostgreSQL, MySQL / MariaDB, Redis / Valkey, MongoDB (including SRV URIs, replica sets and Atlas)
 - Passwords are stored in the system keychain, not in config files
+- Use 1Password Database items as connections: pick single items, or link a whole vault and keep it in sync (see below)
 - Read-only connections for production: statements that write are rejected
-- Environment tags (local / staging / production) with colours, so you always know where you are
+- Writes to production and pre-release connections ask for confirmation first
+- Environment tags (local / dev / test / staging / production) with colours, so you always know where you are
+- Idle connections are checked before reuse and reconnect on their own, for example after a VPN drop
 
 **Query and results**
 
@@ -52,10 +55,37 @@ Mooring is a native desktop database client built with Rust and Tauri. Query res
 - Key browser with type filters, value viewer and editor, TTL
 - Built-in console
 
+**MongoDB**
+
+- Database and collection tree; documents with mongosh-style filter, projection and sort
+- Tree, JSON, EJSON and table views; edits send only the changed fields, with a diff preview
+- Aggregation pipeline builder with per-stage previews, exportable to Java (Spring Data) and Node.js
+- Index usage statistics and schema analysis over a sample
+
+**1Password**
+
+Mooring can read connections from 1Password Database items through the official [1Password CLI](https://developer.1password.com/docs/cli/get-started/) (`op`), with the 1Password desktop app integration turned on.
+
+- Add single items, or link a whole vault: new items appear as connections, renamed items follow, and removed items disappear
+- Host, port, user, database and TLS settings come from the item, including a full connection URI in the server field
+- When you unlink a vault you choose whether to keep the connections as plain ones (without the password), link them item by item, or delete them; open sessions are closed right away
+
 **Look and feel**
 
 - Light and dark themes, accent colours, optional translucent sidebar on macOS
 - Interface in English, 简体中文 and 繁體中文
+- Signed automatic updates, with a stable and a beta channel
+
+## Security
+
+- **Passwords** are kept in the system keychain. Config files only hold host, port, user and options.
+- **1Password passwords** are not saved anywhere by default. Opening a connection asks 1Password (usually Touch ID); the password stays in memory only while the connection is in use, and is fetched again after 12 hours or after the Mac sleeps. Saving a copy in the keychain is optional and off by default.
+- **Secrets in 1Password options are not copied.** Options that look like passwords, tokens or keys are dropped, as are options that turn off certificate checks. Only known-safe options are kept.
+- **When a 1Password item moves to another host**, the connection follows it. A saved keychain copy is deleted before the new host is used, and a connection that required TLS keeps requiring it.
+- **Read-only is enforced by the server where possible**: PostgreSQL and MySQL sessions are put into read-only transaction mode, Redis commands are checked against the server's own command flags, and MongoDB edits are refused.
+- **CSV exports guard against formula injection**: cells that start with `=`, `+`, `-` or `@` are prefixed so spreadsheets show them as text (on by default, can be turned off per export).
+- **Exports are written to a temporary file first** and moved into place when complete, so a failed export never leaves a half-written file over your old one.
+- **No telemetry.** Apart from your own databases, the only network request is the update check to GitHub, which you can turn off in Settings → About. Updates are signed and verified before they are installed.
 
 ## Download
 
@@ -85,7 +115,6 @@ pnpm tauri build    # build an unsigned release bundle
 - Import and export connections, with passwords optionally encrypted by a passphrase
 - SSH tunnels and custom CA certificates
 - Redis Cluster and Sentinel; editing lists, sets and sorted sets
-- MongoDB
 - AI assistant with your own API key
 
 ## License
