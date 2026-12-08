@@ -12,6 +12,7 @@ mod mem;
 #[cfg(target_os = "macos")]
 mod menu;
 mod mysql;
+mod onepass;
 mod pg;
 mod pg_meta;
 mod mongo;
@@ -66,6 +67,16 @@ pub fn run() {
             commands::test_connection,
             commands::save_connection,
             commands::delete_connection,
+            commands::op_accounts,
+            commands::op_items,
+            commands::op_item_engines,
+            commands::op_preview,
+            commands::op_linked_vaults,
+            commands::op_link_vault,
+            commands::op_unlink_vault,
+            commands::op_sync_vaults,
+            commands::op_sync_vault,
+            commands::op_status,
             commands::connect,
             commands::disconnect,
             commands::run_query,

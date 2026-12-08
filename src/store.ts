@@ -15,6 +15,7 @@ import type {
   Engine,
   Filter,
   HistoryInput,
+  LinkedVault,
   MongoCollInfo,
   MongoDbInfo,
   MongoTopology,
@@ -23,6 +24,8 @@ import type {
   SchemaInfo,
   TableInfo,
   TableStructure,
+  UnlinkMode,
+  VaultSync,
 } from "@/lib/types";
 
 export type ConnStatus = "off" | "connecting" | "on" | "error";
@@ -124,6 +127,13 @@ interface State {
   mongoColls: Record<string, Loadable<MongoCollInfo[]>>;
   /** 对象树节点展开状态；没有记录时用各层的默认值 */
   expanded: Record<string, boolean>;
+  /** 关联的 1Password 保险库 */
+  opVaults: LinkedVault[];
+  /**
+   * 保险库同步：running 正在同步的保险库（键见 vaultKey）；results 上一次的结果（侧边栏提示，可关闭）；
+   * error 整体失败；added 上一次新加入的连接 id，侧边栏标「新」，提示关掉后清除
+   */
+  opSync: { running: string[]; results: VaultSync[] | null; error: AppError | null; added: string[] };
 }
 
 let state: State = {
@@ -142,6 +152,8 @@ let state: State = {
   mongoDbs: {},
   mongoColls: {},
   expanded: {},
+  opVaults: [],
+  opSync: { running: [], results: null, error: null, added: [] },
 };
 
 /** 对象树和结构缓存的键；db 为 null 表示默认库 */
@@ -211,7 +223,72 @@ const DEFAULT_PAGE = 100;
 let tabSeq = 0;
 const cancelRequested = new Set<string>();
 
+/** 关联保险库的键：账户 + 保险库 id */
+export const vaultKey = (v: { account: string; vault: string }) => `${v.account}/${v.vault}`;
+
+/** 同步、取消关联后：连接可能被移除，关掉它们的标签页 */
+function closeOrphanTabs() {
+  const ids = new Set(state.conns.map((c) => c.id));
+  for (const tab of state.tabs.filter((x) => !ids.has(x.connId))) actions.closeTab(tab.id);
+}
+
 export const actions = {
+  // ---------------- 1Password 保险库 ----------------
+
+  async loadOpVaults() {
+    set({ opVaults: await api.opLinkedVaults() });
+  },
+
+  /** 同步关联的保险库：不给参数时同步全部；没有关联时什么也不做 */
+  async syncOpVaults(only?: LinkedVault) {
+    const targets = (only ? [only] : state.opVaults).filter((v) => !v.pendingUnlink);
+    const keys = targets.map(vaultKey);
+    if (!keys.length || keys.some((k) => state.opSync.running.includes(k))) return;
+    set({ opSync: { running: keys, results: null, error: null, added: [] } });
+    try {
+      const results = only ? [await api.opSyncVault(only.account, only.vault)] : await api.opSyncVaults();
+      set({ opSync: { running: [], results, error: null, added: results.flatMap((r) => r.added.map((a) => a.id)) } });
+    } catch (e) {
+      set({ opSync: { running: [], results: null, error: toAppError(e), added: [] } });
+    }
+    await actions.loadConnections();
+    closeOrphanTabs();
+  },
+
+  /** 关联整个保险库并立即同步一次，结果显示在侧边栏 */
+  async linkOpVault(vault: LinkedVault) {
+    const key = vaultKey(vault);
+    set({ opSync: { running: [key], results: null, error: null, added: [] } });
+    try {
+      const result = await api.opLinkVault(vault);
+      set({ opSync: { running: [], results: [result], error: null, added: result.added.map((a) => a.id) } });
+    } catch (e) {
+      set({ opSync: { running: [], results: null, error: toAppError(e), added: [] } });
+    }
+    await Promise.all([actions.loadOpVaults(), actions.loadConnections()]);
+  },
+
+  async unlinkOpVault(account: string, vault: string, mode: UnlinkMode) {
+    try {
+      await api.opUnlinkVault(account, vault, mode);
+    } catch (e) {
+      await Promise.allSettled([actions.loadOpVaults(), actions.loadConnections()]);
+      closeOrphanTabs();
+      throw e;
+    }
+    // 这个保险库的同步结果提示不再有意义
+    set((s) => {
+      const results = s.opSync.results?.filter((r) => !(r.account === account && r.vault === vault)) ?? null;
+      return { opSync: { ...s.opSync, results: results?.length ? results : null } };
+    });
+    await Promise.all([actions.loadOpVaults(), actions.loadConnections()]);
+    closeOrphanTabs();
+  },
+
+  dismissOpSync() {
+    set((s) => ({ opSync: { running: s.opSync.running, results: null, error: null, added: [] } }));
+  },
+
   async loadConnections() {
     const [list, groups] = await Promise.all([api.listConnections(), api.listGroups()]);
     // 保留界面上的连接状态（连接中 / 失败），只刷新配置

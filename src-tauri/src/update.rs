@@ -159,7 +159,7 @@ pub fn app_info(app: AppHandle) -> AppInfo {
 /// 用系统浏览器打开本仓库的页面
 #[tauri::command]
 pub fn open_repo_url(url: String) -> AppResult<()> {
-    if !(url == REPO || url.starts_with(&format!("{REPO}/"))) {
+    if !(url == REPO || url.starts_with(&format!("{REPO}/")) || url == crate::onepass::CLI_DOCS) {
         return Err(err("url not allowed"));
     }
     #[cfg(target_os = "macos")]

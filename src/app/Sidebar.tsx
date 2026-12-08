@@ -6,8 +6,10 @@ import { envShort } from "@/lib/env";
 import type { Env } from "@/lib/types";
 import { cn, isImeKey } from "@/lib/utils";
 import { qualifiedName } from "@/lib/format";
-import { ENGINE_SHORT } from "@/lib/engine";
-import { actions, engineOf, getState, metaKey, useStore, type ConnState } from "@/store";
+import { EngineIcon } from "@/components/EngineIcon";
+import { actions, engineOf, getState, metaKey, useStore, vaultKey, type ConnState } from "@/store";
+import { KeyIcon, SyncIcon, VaultIcon } from "@/features/connections/opParts";
+import { OpSyncToast } from "@/features/connections/OpSyncToast";
 import { ConnTree, Label, prefetchForFilter, treeHit, type TableMenuTarget } from "./ObjectTree";
 import { hasUpdate, useUpdate } from "@/features/update/update";
 
@@ -123,10 +125,10 @@ function StatusDot({ c, t }: { c: ConnState; t: T }) {
   );
 }
 
-/** 行尾：平时显示数据库类型，失败时显示「重试」 */
+/** 行尾：平时显示数据库类型的 logo，失败时显示「重试」 */
 function meta(c: ConnState, t: T) {
   if (c.status === "error") return { text: t("nav.retry"), cls: "text-prod", fg: "text-mu" };
-  return { text: ENGINE_SHORT[c.engine ?? "postgres"], cls: "text-mu", fg: c.status === "off" ? "text-mu" : "text-tx" };
+  return { text: null, cls: "", fg: c.status === "off" ? "text-mu" : "text-tx" };
 }
 
 /** 生产 / 预发布 / 测试 环境在名字后面加个小标签；本地和开发不加 */
@@ -171,6 +173,8 @@ export function Sidebar() {
   const conns = useStore((s) => s.conns);
   const allGroups = useStore((s) => s.groups);
   const historyOpen = useStore((s) => s.history.open);
+  const opVaults = useStore((s) => s.opVaults);
+  const opSync = useStore((s) => s.opSync);
   const upd = useUpdate().phase;
   const updateDot = hasUpdate(upd) && "info" in upd && upd.info ? t("about.available", { v: upd.info.version }) : "";
   const activeConnId = useStore((s) => {
@@ -385,6 +389,8 @@ export function Sidebar() {
 
         {groups.map(([group, list]) => {
           const gOpen = !collapsed[group] || !!q;
+          const vault = opVaults.find((v) => v.group === group);
+          const syncing = !!vault && opSync.running.includes(vaultKey(vault));
           const on = list.filter((c) => c.status === "on").length;
           const empty = conns.every((c) => c.group !== group);
           return (
@@ -393,6 +399,7 @@ export function Sidebar() {
               {...dropProps(group)}
               className={cn("flex flex-col gap-0.5 rounded-[8px]", dropTarget === group && "bg-ac-soft/60 outline-1 outline-ac outline-dashed")}
             >
+              <div className="group/g relative flex items-center">
               <button
                 type="button"
                 onClick={() => setCollapsed((s) => ({ ...s, [group]: !s[group] }))}
@@ -400,15 +407,32 @@ export function Sidebar() {
                   e.preventDefault();
                   setMenu({ kind: "group", name: group, x: e.clientX, y: e.clientY, empty });
                 }}
-                className={cn(rowBase, "pl-1.5 font-semibold text-tx hover:bg-sel/60")}
+                className={cn(rowBase, "pl-1.5 font-semibold text-tx hover:bg-sel/60", vault && "pr-8")}
               >
                 <Chevron open={gOpen} />
-                <FolderIcon />
+                {vault ? <VaultIcon className="text-kw" /> : <FolderIcon />}
                 <span className="truncate">{group}</span>
-                <span className="ml-auto text-[11px] font-normal whitespace-nowrap text-mu">
-                  {empty ? t("nav.groupEmptyMeta") : t("nav.groupConnected", { on, total: list.length })}
+                <span className={cn("ml-auto text-[11px] font-normal whitespace-nowrap", syncing ? "text-kw" : "text-mu")}>
+                  {syncing ? t("op.syncing") : empty ? t("nav.groupEmptyMeta") : t("nav.groupConnected", { on, total: list.length })}
                 </span>
               </button>
+              {/* 关联了 1Password 保险库的分组：同步按钮 */}
+              {vault && (
+                <button
+                  type="button"
+                  disabled={syncing || !!vault.pendingUnlink}
+                  onClick={() => void actions.syncOpVaults(vault)}
+                  title={t("op.syncFrom")}
+                  aria-label={t("op.syncVault", { name: vault.vaultName })}
+                  className={cn(
+                    "absolute right-1 flex size-[22px] items-center justify-center rounded-md",
+                    syncing ? "bg-kw-soft text-kw" : "text-mu hover:bg-sel hover:text-tx",
+                  )}
+                >
+                  <SyncIcon spinning={syncing} />
+                </button>
+              )}
+              </div>
               {gOpen && empty && (
                 <div className="py-[5px] pr-2 pl-5 text-xs leading-snug text-mu">{t("nav.groupEmptyHint")}</div>
               )}
@@ -430,7 +454,7 @@ export function Sidebar() {
                         e.dataTransfer.effectAllowed = "move";
                       }}
                       onDragEnd={() => setDropTarget(null)}
-                      title={c.status === "error" && c.error ? `${c.name}\n${errorText(c.error, t)}` : `${c.name}\n${c.user ? c.user + "@" : ""}${c.host}${c.srv || c.host.includes(",") ? "" : `:${c.port}`}${c.database ? "/" + c.database : ""}`}
+                      title={c.status === "error" && c.error ? `${c.name}\n${errorText(c.error, t)}` : `${c.name}\n${c.user ? c.user + "@" : ""}${c.host}${c.srv || c.host.includes(",") ? "" : `:${c.port}`}${c.database ? "/" + c.database : ""}${c.op ? "\n" + t("op.sidebar", { vault: c.op.vaultName, title: c.op.title }) : ""}`}
                       onClick={() => open(c)}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -453,8 +477,20 @@ export function Sidebar() {
                       </span>
                       <StatusDot c={c} t={t} />
                       <MidName name={c.name} className={m.fg} q={q} />
+                      {c.op && (
+                        <span role="img" aria-label={t("op.badge")} className="flex shrink-0">
+                          <KeyIcon size={11} className="text-kw" />
+                        </span>
+                      )}
+                      {opSync.added.includes(c.id) && (
+                        <span className="shrink-0 rounded-[4px] bg-ac-soft px-[5px] text-[10px] font-semibold text-ac-text">{t("op.new")}</span>
+                      )}
                       <EnvChip env={c.env} t={t} />
-                      <span className={cn("ml-auto text-[11px] font-normal whitespace-nowrap", m.cls)}>{m.text}</span>
+                      {m.text === null ? (
+                        <EngineIcon engine={c.engine ?? "postgres"} size="xs" className="ml-auto" />
+                      ) : (
+                        <span className={cn("ml-auto text-[11px] font-normal whitespace-nowrap", m.cls)}>{m.text}</span>
+                      )}
                     </button>
                     {treeOpen && (
                       <ConnTree conn={c} q={treeQ} onTableMenu={(target) =>
@@ -468,6 +504,8 @@ export function Sidebar() {
           );
         })}
       </div>
+
+      <OpSyncToast />
 
       {notice && <div className="border-t border-chrome-line px-3.5 py-2 text-xs text-prod">{notice}</div>}
 

@@ -29,6 +29,17 @@ pub enum Engine {
     Mongo,
 }
 
+impl Engine {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Postgres => 5432,
+            Self::Mysql => 3306,
+            Self::Redis => 6379,
+            Self::Mongo => 27017,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SslMode {
@@ -68,6 +79,10 @@ pub struct ConnectionConfig {
     /// 写操作执行前二次确认；没设置过时按环境：生产、预发布确认（由界面判断）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_writes: Option<bool>,
+    /// 来自 1Password 的连接：主机、端口、用户名、数据库、密码以条目为准（见 onepass.rs），
+    /// 这里的主机等字段只是显示用的副本
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<crate::onepass::OpRef>,
 }
 
 impl ConnectionConfig {
@@ -95,6 +110,9 @@ pub struct ConfigStore {
     items: Mutex<Vec<ConnectionConfig>>,
     /// 分组顺序（包括还没有连接的空分组），存在 groups.json
     groups: Mutex<Vec<String>>,
+    /// 关联的 1Password 保险库，存在 op_vaults.json
+    vaults_path: PathBuf,
+    vaults: Mutex<Vec<crate::onepass::LinkedVault>>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> AppResult<T> {
@@ -140,18 +158,61 @@ fn write_json<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) -> AppRe
     Ok(())
 }
 
+impl ConnectionConfig {
+    /// 连到哪里、怎么连：地址和传输设置
+    #[allow(clippy::type_complexity)]
+    pub fn target(&self) -> (&str, u16, &str, &str, SslMode, bool, &[(String, String)]) {
+        (&self.host, self.port, &self.user, &self.database, self.ssl_mode, self.srv, &self.params)
+    }
+}
+
 impl ConfigStore {
     pub fn load(dir: PathBuf) -> AppResult<Self> {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("connections.json");
         let groups_path = dir.join("groups.json");
-        let items: Vec<ConnectionConfig> = read_json(&path)?;
+        let mut items: Vec<ConnectionConfig> = read_json(&path)?;
+        // 旧版本导入 1Password 连接时会把条目里的连接选项原样存下来（可能含凭据）：按名单清掉
+        let mut cleaned = false;
+        for c in items.iter_mut().filter(|c| c.op.is_some()) {
+            let safe = crate::onepass::safe_params(c.engine, &c.params);
+            if safe != c.params {
+                c.params = safe;
+                cleaned = true;
+            }
+        }
+        if cleaned {
+            write_json(&path, &items)?;
+        }
         let groups: Vec<String> = read_json(&groups_path)?;
+        let vaults_path = dir.join("op_vaults.json");
+        let mut vaults: Vec<crate::onepass::LinkedVault> = read_json(&vaults_path)?;
+        let mut recovered = false;
+        for c in &items {
+            let Some(source) = c.op.as_ref().filter(|o| o.linked_vault) else { continue };
+            if !vaults.iter().any(|v| v.account == source.account && v.vault == source.vault) {
+                vaults.push(crate::onepass::LinkedVault {
+                    account: source.account.clone(),
+                    vault: source.vault.clone(),
+                    vault_name: source.vault_name.clone(),
+                    group: c.group.clone(),
+                    persist: source.persist,
+                    created_group: false,
+                    pending_unlink: Some(crate::onepass::UnlinkMode::Detach),
+                });
+                recovered = true;
+            }
+        }
+        if recovered {
+            write_json(&vaults_path, &vaults)?;
+        }
         Ok(Self {
             path,
             groups_path,
             items: Mutex::new(items),
             groups: Mutex::new(groups),
+            vaults_path,
+            vaults: Mutex::new(vaults),
         })
     }
 
@@ -203,15 +264,22 @@ impl ConfigStore {
 
     pub fn upsert(&self, cfg: ConnectionConfig) -> AppResult<()> {
         let group = cfg.group.clone();
-        {
-            let mut items = self.items.lock();
+        self.add_group(&group)?;
+        self.update_connections(|items| {
             match items.iter_mut().find(|c| c.id == cfg.id) {
                 Some(slot) => *slot = cfg,
                 None => items.push(cfg),
             }
-            write_json(&self.path, &*items)?;
-        }
-        self.add_group(&group)
+        })
+    }
+
+    fn update_connections(&self, update: impl FnOnce(&mut Vec<ConnectionConfig>)) -> AppResult<()> {
+        let mut items = self.items.lock();
+        let mut next = items.clone();
+        update(&mut next);
+        write_json(&self.path, &next)?;
+        *items = next;
+        Ok(())
     }
 
     /// 只改分组（拖动连接到另一个分组），不影响已建立的会话。
@@ -232,10 +300,71 @@ impl ConfigStore {
         self.add_group(group)
     }
 
-    pub fn remove(&self, id: &str) -> AppResult<()> {
+    /// 1Password 条目里的主机等信息变了：更新本地显示用的副本，没变就不写文件
+    /// 地址和传输设置（加密、SRV、参数）作为一组更新：用本地副本快速重连时不会拿新地址配旧的加密设置
+    pub fn sync_endpoint(&self, cfg: &ConnectionConfig) -> AppResult<()> {
         let mut items = self.items.lock();
-        items.retain(|c| c.id != id);
-        write_json(&self.path, &*items)
+        let mut next = items.clone();
+        let Some(c) = next.iter_mut().find(|c| c.id == cfg.id) else { return Ok(()) };
+        if c.target() == cfg.target() {
+            return Ok(());
+        }
+        c.host.clone_from(&cfg.host);
+        c.port = cfg.port;
+        c.user.clone_from(&cfg.user);
+        c.database.clone_from(&cfg.database);
+        c.ssl_mode = cfg.ssl_mode;
+        c.srv = cfg.srv;
+        c.params.clone_from(&cfg.params);
+        write_json(&self.path, &next)?;
+        *items = next;
+        Ok(())
+    }
+
+    pub fn linked_vaults(&self) -> Vec<crate::onepass::LinkedVault> {
+        self.vaults.lock().clone()
+    }
+
+    /// 关联保险库；已经关联过的只更新设置
+    pub fn link_vault(&self, v: crate::onepass::LinkedVault) -> AppResult<()> {
+        self.add_group(&v.group)?;
+        self.update_vaults(|vaults| {
+            match vaults.iter_mut().find(|x| x.account == v.account && x.vault == v.vault) {
+                Some(slot) => *slot = v.clone(),
+                None => vaults.push(v),
+            }
+        })
+    }
+
+    pub fn begin_unlink_vault(&self, account: &str, vault: &str, mode: crate::onepass::UnlinkMode) -> AppResult<()> {
+        self.update_vaults(|vaults| {
+            if let Some(v) = vaults.iter_mut().find(|v| v.account == account && v.vault == vault) {
+                v.pending_unlink = Some(mode);
+            }
+        })
+    }
+
+    pub fn vault_unlink_pending(&self, source: &crate::onepass::OpRef) -> bool {
+        source.linked_vault && self.vaults.lock().iter().any(|v| {
+            v.account == source.account && v.vault == source.vault && v.pending_unlink.is_some()
+        })
+    }
+
+    pub fn unlink_vault(&self, account: &str, vault: &str) -> AppResult<()> {
+        self.update_vaults(|vaults| vaults.retain(|v| !(v.account == account && v.vault == vault)))
+    }
+
+    fn update_vaults(&self, update: impl FnOnce(&mut Vec<crate::onepass::LinkedVault>)) -> AppResult<()> {
+        let mut vaults = self.vaults.lock();
+        let mut next = vaults.clone();
+        update(&mut next);
+        write_json(&self.vaults_path, &next)?;
+        *vaults = next;
+        Ok(())
+    }
+
+    pub fn remove(&self, id: &str) -> AppResult<()> {
+        self.update_connections(|items| items.retain(|c| c.id != id))
     }
 }
 
@@ -262,6 +391,7 @@ mod tests {
             params: vec![],
             srv: false,
             confirm_writes: None,
+            op: None,
         }
     }
 
@@ -289,6 +419,36 @@ mod tests {
         assert_eq!(reloaded.groups(), vec!["KP"]);
         assert_eq!(reloaded.get("a").unwrap().group, "KP");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfinished_unlink_is_recovered_and_keeps_the_retry_mode() {
+        use crate::onepass::{OpRef, UnlinkMode};
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = conn("test", "Team");
+        let source = OpRef {
+            account: "account".into(),
+            vault: "vault".into(),
+            item: "item".into(),
+            title: "DB".into(),
+            vault_name: "Team".into(),
+            persist: true,
+            linked_vault: true,
+        };
+        item.op = Some(source.clone());
+        ConfigStore::load(dir.path().into()).unwrap().upsert(item).unwrap();
+
+        // 旧版本可能只留下连接记录。
+        let recovered = ConfigStore::load(dir.path().into()).unwrap();
+        assert!(recovered.vault_unlink_pending(&source));
+        recovered.begin_unlink_vault("account", "vault", UnlinkMode::Delete).unwrap();
+        let reloaded = ConfigStore::load(dir.path().into()).unwrap();
+        assert_eq!(reloaded.linked_vaults()[0].pending_unlink, Some(UnlinkMode::Delete));
+        assert!(reloaded.vault_unlink_pending(&source));
+
+        reloaded.remove("test").unwrap();
+        reloaded.unlink_vault("account", "vault").unwrap();
+        assert!(ConfigStore::load(dir.path().into()).unwrap().linked_vaults().is_empty());
     }
 }
 

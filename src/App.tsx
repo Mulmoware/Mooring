@@ -10,6 +10,7 @@ import { ExportDialog } from "@/features/export/ExportDialog";
 import { ConfirmWriteDialog } from "@/features/confirm/ConfirmWriteDialog";
 import { checkForUpdate, startAutoCheck } from "@/features/update/update";
 import { actions, getState } from "@/store";
+import { getGeneral } from "@/settings/general";
 
 const MAC = navigator.userAgent.includes("Mac");
 
@@ -38,6 +39,10 @@ export default function App() {
 
   useEffect(() => {
     void actions.loadConnections();
+    // 关联了 1Password 保险库且打开了启动时同步：读一次保险库
+    void actions.loadOpVaults().then(() => {
+      if (getGeneral().opSyncOnLaunch) void actions.syncOpVaults();
+    });
     // ⌘, 设置、⌘Y 历史、⌘W 关标签。macOS 上菜单项先拦截快捷键，这里给 Windows / Linux 的 Ctrl 组合键用
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;

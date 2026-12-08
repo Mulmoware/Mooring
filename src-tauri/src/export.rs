@@ -3,7 +3,6 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +41,8 @@ pub struct ExportSpec {
     pub encoding: TextEncoding,
     pub null_as: String,
     pub header: bool,
+    /// 降低表格软件把导出的数据当作公式执行的风险（CWE-1236）。
+    pub safe_formulas: bool,
     // JSON
     pub ndjson: bool,
     pub indent: bool,
@@ -74,6 +75,7 @@ impl Default for ExportSpec {
             encoding: TextEncoding::Utf8Bom,
             null_as: String::new(),
             header: true,
+            safe_formulas: true,
             ndjson: false,
             indent: true,
             big_as_string: true,
@@ -95,7 +97,7 @@ impl Default for ExportSpec {
 
 /// 写到文件，或写进内存（复制到剪贴板、预览）
 pub enum Out {
-    File(PathBuf),
+    File(File),
     Memory,
 }
 
@@ -128,7 +130,7 @@ struct TextOut {
 impl TextOut {
     fn new(out: Out, encoding: TextEncoding) -> AppResult<Self> {
         let mut o = match out {
-            Out::File(p) => TextOut { t: Target::File(BufWriter::with_capacity(1 << 16, File::create(p)?)), gbk: encoding == TextEncoding::Gbk, bytes: 0 },
+            Out::File(file) => TextOut { t: Target::File(BufWriter::with_capacity(1 << 16, file)), gbk: encoding == TextEncoding::Gbk, bytes: 0 },
             // 剪贴板和预览都是 UTF-8 文本，编码选项只对文件有效
             Out::Memory => TextOut { t: Target::Mem(Vec::new()), gbk: false, bytes: 0 },
         };
@@ -229,12 +231,24 @@ struct Csv {
     sep: String,
     null_as: String,
     line: String,
+    safe_formulas: bool,
+}
+
+/// 表格软件会当公式执行的开头（OWASP CSV Injection）：= + - @ 及其全角形式，
+/// 前面有空白、换行也算（有的软件会先去掉开头空白）；纯数字（如 -5）不算
+fn looks_like_formula(s: &str) -> bool {
+    s.trim_start().starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']) && !json_number(s)
 }
 
 impl Csv {
     fn field(&mut self, s: &str) {
-        if s.contains(self.sep.as_str()) || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        let guard = self.safe_formulas && looks_like_formula(s);
+        if guard || s.contains(self.sep.as_str()) || s.contains('"') || s.contains('\n') || s.contains('\r') {
             self.line.push('"');
+            if guard {
+                // Excel 将加在引号内的制表符保留为文本前缀。
+                self.line.push('\t');
+            }
             self.line.push_str(&s.replace('"', "\"\""));
             self.line.push('"');
         } else {
@@ -254,7 +268,7 @@ impl Sink for Csv {
                 Some(s) => self.field(s),
                 None => {
                     let n = self.null_as.clone();
-                    self.line.push_str(&n);
+                    self.field(&n);
                 }
             }
         }
@@ -461,7 +475,7 @@ const XLSX_MAX_ROWS: u32 = 1_048_576;
 
 struct Xlsx {
     wb: rust_xlsxwriter::Workbook,
-    path: PathBuf,
+    file: File,
     cols: Vec<Column>,
     sheet: String,
     sheets: usize,
@@ -539,8 +553,8 @@ impl Sink for Xlsx {
         Ok(())
     }
     fn finish(mut self: Box<Self>) -> AppResult<Done> {
-        self.wb.save(&self.path).map_err(xerr)?;
-        let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or_default();
+        self.wb.save_to_writer(&mut self.file).map_err(xerr)?;
+        let bytes = self.file.metadata()?.len();
         Ok(Done { bytes, text: None })
     }
     fn bytes(&self) -> u64 {
@@ -555,7 +569,13 @@ pub fn make_sink(spec: &ExportSpec, cols: &[Column], out: Out, widths: Option<Ve
     let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
     Ok(match spec.format {
         Format::Csv => {
-            let mut s = Csv { out: TextOut::new(out, spec.encoding)?, sep: spec.sep.clone(), null_as: spec.null_as.clone(), line: String::new() };
+            let mut s = Csv {
+                out: TextOut::new(out, spec.encoding)?,
+                sep: spec.sep.clone(),
+                null_as: spec.null_as.clone(),
+                line: String::new(),
+                safe_formulas: spec.safe_formulas,
+            };
             if spec.header {
                 let head: Vec<Option<&str>> = names.iter().map(|n| Some(*n)).collect();
                 s.row(&head)?;
@@ -610,12 +630,12 @@ pub fn make_sink(spec: &ExportSpec, cols: &[Column], out: Out, widths: Option<Ve
             Box::new(s)
         }
         Format::Xlsx => {
-            let Out::File(path) = out else {
+            let Out::File(file) = out else {
                 return Err(AppError::Io("Excel can only be saved to a file".into()));
             };
             let mut x = Xlsx {
                 wb: rust_xlsxwriter::Workbook::new(),
-                path,
+                file,
                 cols: cols.to_vec(),
                 sheet: spec.sheet.clone(),
                 sheets: 0,
@@ -680,6 +700,29 @@ mod tests {
     }
 
     #[test]
+    fn csv_formulas() {
+        assert!(looks_like_formula("=HYPERLINK(\"x\")") && looks_like_formula("@SUM(A1)") && looks_like_formula("+1 555"));
+        assert!(!looks_like_formula("-5") && !looks_like_formula("-0.5e3") && !looks_like_formula("a=b"));
+        assert!(!looks_like_formula("\thello") && !looks_like_formula("\n") && looks_like_formula(" \t=1"));
+        let cols = [Column { name: "v".into(), type_name: "text".into(), kind: ColumnKind::Text }];
+        let run = |safe: bool| {
+            let dir = std::env::temp_dir().join(format!("mooring-csv-{}", uuid::Uuid::new_v4()));
+            let spec = ExportSpec { safe_formulas: safe, encoding: TextEncoding::Utf8, ..Default::default() };
+            let mut s = make_sink(&spec, &cols, Out::File(File::create(&dir).unwrap()), None).unwrap();
+            s.row(&[Some("=1+1")]).unwrap();
+            s.row(&[Some("-5")]).unwrap();
+            s.row(&[Some("\n＠值")]).unwrap();
+            s.row(&[Some("＝值")]).unwrap();
+            s.finish().unwrap();
+            let out = std::fs::read_to_string(&dir).unwrap();
+            let _ = std::fs::remove_file(&dir);
+            out
+        };
+        assert_eq!(run(true), "v\n\"\t=1+1\"\n-5\n\"\t\n＠值\"\n\"\t＝值\"\n");
+        assert_eq!(run(false), "v\n=1+1\n-5\n\"\n＠值\"\n＝值\n");
+    }
+
+    #[test]
     fn json() {
         let out = render(ExportSpec { format: Format::Json, ..Default::default() }, None);
         assert_eq!(
@@ -720,13 +763,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mooring-export-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.xlsx");
-        let mut s = make_sink(&ExportSpec { format: Format::Xlsx, sheet: "orders".into(), ..Default::default() }, &cols(), Out::File(p.clone()), None).unwrap();
+        let mut s = make_sink(&ExportSpec { format: Format::Xlsx, sheet: "orders".into(), ..Default::default() }, &cols(), Out::File(File::create(&p).unwrap()), None).unwrap();
         for r in ROWS {
             s.row(&r).unwrap();
         }
         assert!(s.finish().unwrap().bytes > 1000);
         let g = dir.join("t.csv");
-        let mut s = make_sink(&ExportSpec { encoding: TextEncoding::Gbk, ..Default::default() }, &cols(), Out::File(g.clone()), None).unwrap();
+        let mut s = make_sink(&ExportSpec { encoding: TextEncoding::Gbk, ..Default::default() }, &cols(), Out::File(File::create(&g).unwrap()), None).unwrap();
         s.row(&[Some("1"), Some("中文"), None, None]).unwrap();
         s.finish().unwrap();
         let bytes = std::fs::read(&g).unwrap();
@@ -773,7 +816,7 @@ mod db_tests {
             &s,
             "SELECT * FROM mooring_export_t ORDER BY id",
             |cols| {
-                *sink.lock() = Some(make_sink(&ExportSpec { encoding: TextEncoding::Utf8, ..Default::default() }, &cols, Out::File(path.clone()), None)?);
+                *sink.lock() = Some(make_sink(&ExportSpec { encoding: TextEncoding::Utf8, ..Default::default() }, &cols, Out::File(File::create(&path)?), None)?);
                 Ok(())
             },
             |r| {

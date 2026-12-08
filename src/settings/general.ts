@@ -10,9 +10,11 @@ export interface General {
   memoryAlertMb: number;
   /** 写操作二次确认的总开关；关掉后所有连接都不再确认 */
   confirmWrites: boolean;
+  /** 启动时同步关联的 1Password 保险库；关闭时只在手动同步时读取，免得每次打开都弹 Touch ID */
+  opSyncOnLaunch: boolean;
 }
 
-const DEFAULTS: General = { history: true, historySkipProd: false, memoryAlertMb: 500, confirmWrites: true };
+const DEFAULTS: General = { history: true, historySkipProd: false, memoryAlertMb: 500, confirmWrites: true, opSyncOnLaunch: false };
 const KEY = "mooring.general";
 
 function load(): General {

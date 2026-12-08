@@ -1007,6 +1007,7 @@ mod tests {
                 params: vec![],
                 srv: false,
                 confirm_writes: None,
+                op: None,
             },
             p[3].to_string(),
         ))

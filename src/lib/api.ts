@@ -1,5 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  Engine,
+  UnlinkMode,
   AppError,
   BrowseRequest,
   Cell,
@@ -13,6 +15,12 @@ import type {
   HistoryFilter,
   HistoryInput,
   HistoryPage,
+  LinkedVault,
+  OpAccount,
+  VaultSync,
+  OpItemSummary,
+  OpPreview,
+  OpStatus,
   QueryEvent,
   QuerySummary,
   RedisEdit,
@@ -75,6 +83,18 @@ export const api = {
     invoke<{ elapsedMs: number; serverVersion: string; topology?: MongoTopology }>("test_connection", { input }),
   saveConnection: (input: ConnectionInput) => invoke<ConnectionConfig>("save_connection", { input }),
   deleteConnection: (id: string) => invoke<void>("delete_connection", { id }),
+  opAccounts: () => invoke<OpAccount[]>("op_accounts"),
+  opItems: (account: string) => invoke<OpItemSummary[]>("op_items", { account }),
+  /** 条目 ID → 数据库类型（认不出的不在里面）；要几秒，列表先显示，图标随后补上 */
+  opItemEngines: (account: string) => invoke<Record<string, Engine>>("op_item_engines", { account }),
+  opPreview: (account: string, vault: string, item: string) => invoke<OpPreview>("op_preview", { account, vault, item }),
+  opLinkedVaults: () => invoke<LinkedVault[]>("op_linked_vaults"),
+  opLinkVault: (vault: LinkedVault) => invoke<VaultSync>("op_link_vault", { vault }),
+  /** 自动加入的连接：detach 保留连接信息、删除密码；linkItems 改为单独关联；delete 一起删除 */
+  opUnlinkVault: (account: string, vault: string, mode: UnlinkMode) => invoke<void>("op_unlink_vault", { account, vault, mode }),
+  opSyncVaults: () => invoke<VaultSync[]>("op_sync_vaults"),
+  opSyncVault: (account: string, vault: string) => invoke<VaultSync>("op_sync_vault", { account, vault }),
+  opStatus: () => invoke<OpStatus>("op_status"),
   connect: (id: string) => invoke<{ serverVersion: string }>("connect", { id }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   runQuery: (connId: string, database: Db, sql: string, onEvent: (e: QueryEvent) => void) =>

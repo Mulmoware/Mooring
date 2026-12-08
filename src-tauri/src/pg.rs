@@ -168,6 +168,21 @@ fn column_kind(ty: &tokio_postgres::types::Type) -> ColumnKind {
 const PROGRESS_EVERY: Duration = Duration::from_millis(120);
 const FLUSH_ROWS: usize = 2000;
 
+/// 只读连接每条语句前都重新设一次只读。启动参数只是会话默认值，用户可以用
+/// `SET default_transaction_read_only = off`、`set_config(...)`、`BEGIN READ WRITE` 改掉；
+/// 这里把会话默认和当前事务（在 BEGIN 开的事务里时）都设回只读。
+/// 事务里一旦执行过语句就不能再从只读改成读写，所以一条语句自己改不了自己。
+/// 这只是防误操作，生产库还是应该用数据库里的只读账号。
+async fn enforce_read_only(session: &Session) {
+    if session.config.read_only {
+        // 失败只会是事务已出错（只剩 ROLLBACK 能用）或连接断了，用户的语句同样执行不了写入
+        let _ = session
+            .client
+            .simple_query("SELECT set_config('default_transaction_read_only', 'on', false), set_config('transaction_read_only', 'on', true)")
+            .await;
+    }
+}
+
 pub async fn run_query(
     session: &Session,
     sql: &str,
@@ -175,6 +190,7 @@ pub async fn run_query(
     mut emit: impl FnMut(QueryEvent),
 ) -> AppResult<QuerySummary> {
     let started = Instant::now();
+    enforce_read_only(session).await;
     let max_rows = session.config.max_rows as usize;
 
     let stmt = session.client.prepare(sql).await.map_err(|e| {
@@ -315,6 +331,7 @@ mod tests {
                 params: vec![],
                 srv: false,
                 confirm_writes: None,
+                op: None,
             },
             p[3].to_string(),
         ))
@@ -444,6 +461,20 @@ mod tests {
             matches!(err, AppError::Db(ref d) if d.code == "57014"),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_cannot_be_switched_off() {
+        let Some((c, pw)) = cfg(1000, true) else {
+            return;
+        };
+        let s = connect(&c, Some(&pw)).await.unwrap();
+        let run = |sql: &'static str| run_query(&s, sql, Arc::new(ResultSet::new()), |_| {});
+        run("SET default_transaction_read_only = off").await.unwrap();
+        assert!(run("CREATE TEMP TABLE ro_probe (x int)").await.is_err());
+        run("BEGIN READ WRITE").await.unwrap();
+        assert!(run("CREATE TEMP TABLE ro_probe (x int)").await.is_err());
+        let _ = run("ROLLBACK").await;
     }
 
     #[tokio::test]

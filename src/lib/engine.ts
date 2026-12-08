@@ -1,16 +1,7 @@
 import type { T } from "@/i18n";
 import type { Engine, MongoTopology } from "./types";
 
-/** 连接类型徽标（新建连接、侧边栏共用），颜色与设计稿一致 */
-export const ENGINE_BADGE: Record<Engine, { text: string; color: string }> = {
-  postgres: { text: "PG", color: "var(--kw)" },
-  mysql: { text: "My", color: "var(--warn)" },
-  redis: { text: "R", color: "var(--prod)" },
-  mongo: { text: "Mg", color: "var(--ac)" },
-};
-
 /** 侧边栏连接行右侧的类型简称，与设计稿一致 */
-export const ENGINE_SHORT: Record<Engine, string> = { postgres: "PG", mysql: "MySQL", redis: "Redis", mongo: "Mongo" };
 
 export const ENGINE_NAME: Record<Engine, string> = {
   postgres: "PostgreSQL",

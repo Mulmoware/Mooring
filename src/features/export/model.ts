@@ -49,6 +49,8 @@ export interface ExportOptions {
   encoding: TextEncoding;
   nullAs: "" | "NULL" | "\\N";
   header: boolean;
+  /** CSV：以 = + - @ 开头的文本前加单引号，防止表格软件当公式执行 */
+  safeFormulas: boolean;
   ndjson: boolean;
   indent: boolean;
   bigAsString: boolean;
@@ -70,6 +72,7 @@ const DEFAULTS: ExportOptions = {
   encoding: "utf8-bom",
   nullAs: "",
   header: true,
+  safeFormulas: true,
   ndjson: false,
   indent: true,
   bigAsString: true,
@@ -105,6 +108,7 @@ export function buildSpec(o: ExportOptions, names: { sheet: string; table: strin
     encoding: o.encoding,
     nullAs: o.nullAs,
     header: o.format === "md" ? o.mdHeader : o.header,
+    safeFormulas: o.safeFormulas,
     ndjson: o.ndjson,
     indent: o.indent,
     bigAsString: o.bigAsString,

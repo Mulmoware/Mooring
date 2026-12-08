@@ -69,13 +69,13 @@ pub fn delete_password(conn_id: &str) -> AppResult<()> {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(e) => return Err(e.into()),
     }
-    // 旧条目是别的程序建的，macOS 可能要用户授权；删不掉不影响这次操作
+    cache_put(conn_id, None);
+    // 旧条目可能需要授权。失败时交给调用方保留重试入口。
     for service in LEGACY_SERVICES {
         match keyring::Entry::new(service, conn_id).and_then(|e| e.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => eprintln!("delete legacy keychain entry ({service}): {e}"),
+            Err(e) => return Err(e.into()),
         }
     }
-    cache_put(conn_id, None);
     Ok(())
 }

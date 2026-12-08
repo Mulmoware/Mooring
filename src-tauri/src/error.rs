@@ -13,6 +13,9 @@ pub enum AppError {
     TlsInit(String),
     #[error("keychain: {0}")]
     Keychain(String),
+    /// 1Password CLI 返回的错误（原文透传）
+    #[error("1Password: {0}")]
+    OnePassword(String),
     #[error("{0}")]
     Io(String),
     #[error("invalid input: {0:?}")]
@@ -48,6 +51,10 @@ pub enum Reason {
     BadDocument,
     /// MongoDB：聚合预览里有会写数据的阶段（$out / $merge）
     AggWrite,
+    /// 没找到 1Password CLI（op）
+    OpNotInstalled,
+    ConnectionChanged,
+    VaultUnlinkPending,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +134,7 @@ enum ErrorPayload<'a> {
     Connection { message: &'a str },
     TlsInit { message: &'a str },
     Keychain { message: &'a str },
+    OnePassword { message: &'a str },
     Io { message: &'a str },
     Invalid { reason: Reason },
     UnknownConnection,
@@ -140,6 +148,7 @@ impl Serialize for AppError {
             AppError::Connection(m) => ErrorPayload::Connection { message: m },
             AppError::TlsInit(m) => ErrorPayload::TlsInit { message: m },
             AppError::Keychain(m) => ErrorPayload::Keychain { message: m },
+            AppError::OnePassword(m) => ErrorPayload::OnePassword { message: m },
             AppError::Io(m) => ErrorPayload::Io { message: m },
             AppError::Invalid(r) => ErrorPayload::Invalid { reason: *r },
             AppError::UnknownConnection(_) => ErrorPayload::UnknownConnection,

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { OpStatus } from "@/lib/types";
 import { AboutPane } from "@/features/update/AboutPane";
 import { hasUpdate, useUpdate } from "@/features/update/update";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -326,6 +327,53 @@ function Check({ on, onChange, label, hint, disabled }: { on: boolean; onChange:
   );
 }
 
+/** 1Password：CLI 是否装好（版本），以及启动时是否同步关联的保险库 */
+function OnePasswordSection() {
+  const t = useT();
+  const g = useGeneral();
+  const [status, setStatus] = useState<OpStatus | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setStatus(null);
+    void api.opStatus().then((s) => live && setStatus(s));
+    return () => {
+      live = false;
+    };
+  }, [attempt]);
+  const ok = !!status?.version;
+  return (
+    <section className="flex flex-col gap-2.5">
+      <h2 className={H2}>1Password</h2>
+      <div className="flex items-center gap-3">
+        <span className="flex flex-1 flex-col gap-0.5">
+          <span>{t("settings.opCli")}</span>
+          <span className="text-xs text-mu">{t("settings.opCliHint")}</span>
+        </span>
+        <span className={cn("flex items-center gap-1.5 text-[12.5px]", ok ? "text-ac-text" : status ? "text-warn-text" : "text-mu")}>
+          {status && <span className={cn("size-2 rounded-full", ok ? "bg-ac" : "bg-warn")} />}
+          <span className="font-mono" title={status?.path ?? undefined}>
+            {!status ? t("settings.opChecking") : ok ? `op ${status.version}` : status.path ? t("settings.opBroken") : t("settings.opMissing")}
+          </span>
+        </span>
+        <button
+          type="button"
+          onClick={() => setAttempt((n) => n + 1)}
+          className="h-[26px] rounded-[7px] border border-bd bg-transparent px-2.5 text-tx hover:bg-sel/60"
+        >
+          {t("op.recheck")}
+        </button>
+      </div>
+      <Check
+        on={g.opSyncOnLaunch}
+        onChange={() => setGeneral({ opSyncOnLaunch: !g.opSyncOnLaunch })}
+        label={t("settings.opSyncOnLaunch")}
+        hint={t("settings.opSyncOnLaunchHint")}
+      />
+    </section>
+  );
+}
+
 function GeneralPane() {
   const t = useT();
   const g = useGeneral();
@@ -362,6 +410,7 @@ function GeneralPane() {
           hint={t("settings.confirmWritesHint")}
         />
       </section>
+      <OnePasswordSection />
       <section className="flex flex-col gap-2.5">
         <h2 className={H2}>{t("settings.memory")}</h2>
         <label className="flex items-center gap-3">

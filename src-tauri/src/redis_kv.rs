@@ -465,20 +465,53 @@ pub fn split_args(line: &str) -> Result<Vec<Vec<u8>>, ()> {
     Ok(out)
 }
 
-/// 只读连接上，用 COMMAND INFO 的 write 标记判断；服务端不支持时按名单判断
-async fn is_write_command(s: &Session, name: &str) -> bool {
-    let info: Result<Value, _> = s.query(redis::cmd("COMMAND").arg("INFO").arg(name)).await;
+/// 带子命令的命令（CONFIG GET / CONFIG SET 这种），读写看子命令
+const CONTAINERS: [&str; 16] = [
+    "ACL", "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "DEBUG", "FUNCTION", "LATENCY", "MEMORY", "MODULE", "OBJECT",
+    "PUBSUB", "SCRIPT", "SLOWLOG", "XGROUP", "XINFO",
+];
+
+/// 没有 readonly 标记但确定不改数据的命令
+const SAFE: [&str; 20] = [
+    "PING", "ECHO", "INFO", "TIME", "LASTSAVE", "ROLE", "DBSIZE", "CONFIG|GET", "CLIENT|LIST", "CLIENT|INFO",
+    "CLIENT|GETNAME", "CLIENT|ID", "SLOWLOG|GET", "SLOWLOG|LEN", "LATENCY|LATEST", "LATENCY|HISTORY", "COMMAND|INFO",
+    "COMMAND|COUNT", "COMMAND|DOCS", "PUBSUB|CHANNELS",
+];
+
+/// 拿不到命令信息（服务端不支持、ACL 不让查）时放行的只读命令
+const READ: [&str; 52] = [
+    "GET", "MGET", "GETRANGE", "STRLEN", "EXISTS", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "KEYS", "SCAN",
+    "RANDOMKEY", "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HSCAN", "HSTRLEN", "LRANGE", "LLEN",
+    "LINDEX", "LPOS", "SMEMBERS", "SISMEMBER", "SMISMEMBER", "SCARD", "SSCAN", "SRANDMEMBER", "ZRANGE", "ZSCORE", "ZCARD",
+    "ZCOUNT", "ZRANK", "ZREVRANK", "ZSCAN", "XRANGE", "XREVRANGE", "XLEN", "OBJECT|ENCODING", "OBJECT|IDLETIME",
+    "OBJECT|FREQ", "OBJECT|REFCOUNT", "MEMORY|USAGE", "MEMORY|STATS", "XINFO|STREAM", "XINFO|GROUPS", "XINFO|CONSUMERS",
+    "PUBSUB|NUMSUB",
+];
+
+/// 实际执行的命令名：带子命令的写成 CONFIG|SET
+fn full_name(args: &[Vec<u8>]) -> String {
+    let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    match args.get(1) {
+        Some(sub) if CONTAINERS.contains(&name.as_str()) => format!("{name}|{}", String::from_utf8_lossy(sub).to_ascii_uppercase()),
+        _ => name,
+    }
+}
+
+/// 只读连接上能不能执行：只放行 COMMAND INFO 标了 readonly（且没标 write）的命令和确定安全的少数命令；
+/// 带子命令的按子命令查。拿不到命令信息时只放行名单里的读命令，其余一律拒绝
+async fn allowed_read_only(s: &Session, full: &str) -> bool {
+    if SAFE.contains(&full) {
+        return true;
+    }
+    let info: Result<Value, _> = s.query(redis::cmd("COMMAND").arg("INFO").arg(full.to_ascii_lowercase())).await;
     if let Ok(Value::Array(items)) = info
         && let Some(Value::Array(spec)) = items.first()
         && let Some(Value::Array(flags) | Value::Set(flags)) = spec.get(2)
     {
-        return flags.iter().any(|f| text(f) == "write");
+        let flags: Vec<String> = flags.iter().map(text).collect();
+        return flags.iter().any(|f| f == "readonly") && !flags.iter().any(|f| f == "write");
     }
-    const WRITE: [&str; 20] = [
-        "SET", "DEL", "UNLINK", "EXPIRE", "PERSIST", "HSET", "HDEL", "LPUSH", "RPUSH", "LPOP", "RPOP", "SADD", "SREM",
-        "ZADD", "ZREM", "FLUSHDB", "FLUSHALL", "RENAME", "INCR", "XADD",
-    ];
-    WRITE.contains(&name.to_ascii_uppercase().as_str())
+    READ.contains(&full)
 }
 
 pub async fn command(s: &Session, line: &str) -> AppResult<String> {
@@ -501,7 +534,7 @@ pub async fn command(s: &Session, line: &str) -> AppResult<String> {
             position: None,
         }));
     }
-    if s.config.read_only && is_write_command(s, &name).await {
+    if s.config.read_only && !allowed_read_only(s, &full_name(&args)).await {
         return Err(AppError::Invalid(Reason::ReadOnly));
     }
     let mut cmd = redis::cmd(&name);
@@ -602,6 +635,14 @@ pub fn format_reply(v: &Value, indent: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_subcommands() {
+        let a = |v: &[&str]| v.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+        assert_eq!(full_name(&a(&["config", "set", "x", "y"])), "CONFIG|SET");
+        assert_eq!(full_name(&a(&["get", "k"])), "GET");
+        assert_eq!(full_name(&a(&["CLIENT"])), "CLIENT");
+    }
     use crate::config::{Engine, Env};
 
     #[test]
@@ -635,6 +676,7 @@ mod tests {
             params: vec![],
             srv: false,
             confirm_writes: None,
+            op: None,
         };
         let s = connect(&cfg, None).await.unwrap();
         println!("{}", s.server_version);

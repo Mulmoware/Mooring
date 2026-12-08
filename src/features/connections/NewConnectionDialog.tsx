@@ -12,11 +12,13 @@ import { api, toAppError } from "@/lib/api";
 import { useT, type T } from "@/i18n";
 import { errorText } from "@/lib/errors";
 import { ENV_COLOR, ENV_ORDER, envHint, envLabel } from "@/lib/env";
-import type { ConnectionConfig, ConnectionInfo, Engine, Env, SslMode } from "@/lib/types";
+import type { ConnectionConfig, ConnectionInfo, Engine, Env, OpPreview, OpRef, SslMode } from "@/lib/types";
 import { mongoTopoLabel, serverLabel } from "@/lib/engine";
 import { useGeneral } from "@/settings/general";
 import { EngineIcon } from "@/components/EngineIcon";
 import { actions, useStore } from "@/store";
+import { OnePasswordPicker } from "./OnePasswordPicker";
+import { CheckBox, KeyIcon, SyncIcon } from "./opParts";
 import { DEFAULT_PORT, PARAM_NOTE, buildUri, getParam, parseUri, setParam, type ParsedUri } from "./uri";
 
 const KINDS: { id: Engine; label: string }[] = [
@@ -34,8 +36,18 @@ const SSL_DEFAULT: Record<Engine, SslMode> = { postgres: "prefer", mysql: "disab
 
 /** 用户名只给提示，不预填 */
 const USER_PH: Partial<Record<Engine, string>> = { postgres: "postgres", mysql: "root", redis: "default" };
+/** 用户名不填时按这个连（Redis 不填就是 default 用户，MongoDB 可以不认证，都不用补） */
+const DEFAULT_USER: Partial<Record<Engine, string>> = { postgres: "postgres", mysql: "root" };
+const userOf = (f: { user: string; engine: Engine }) => f.user.trim() || (DEFAULT_USER[f.engine] ?? "");
 
 const NEW_GROUP = "__new__";
+
+/** 1Password 连接里以条目为准、表单只读的字段 */
+const LOCKED_FIELDS = new Set<string>(["host", "port", "user", "password", "database"]);
+
+/** 主机不填时连本机 */
+const DEFAULT_HOST = "localhost";
+const hostOf = (f: { host: string }) => f.host.trim() || DEFAULT_HOST;
 
 interface Form {
   engine: Engine;
@@ -60,6 +72,8 @@ interface Form {
   confirmWrites: boolean;
   /** 用户自己动过确认开关；没动过时跟着环境走 */
   confirmTouched: boolean;
+  /** 关联的 1Password 条目：主机、端口、用户名、数据库、密码由条目提供 */
+  op: OpRef | null;
 }
 
 const initialForm = (groups: string[], t: T): Form => ({
@@ -68,7 +82,8 @@ const initialForm = (groups: string[], t: T): Form => ({
   group: groups[0] ?? t("group.default"),
   newGroup: "",
   env: "local",
-  host: "localhost",
+  // 只作为占位提示，不填时按 localhost 连接
+  host: "",
   port: "5432",
   user: "",
   password: "",
@@ -83,6 +98,7 @@ const initialForm = (groups: string[], t: T): Form => ({
   srv: false,
   confirmWrites: false,
   confirmTouched: false,
+  op: null,
 });
 
 /** 编辑已有连接：密码留空表示不改 */
@@ -107,6 +123,7 @@ const formOf = (c: ConnectionInfo): Form => ({
   srv: !!c.srv,
   confirmWrites: c.confirmWrites ?? confirmDefault(c.env),
   confirmTouched: c.confirmWrites != null,
+  op: c.op ?? null,
 });
 
 type TestState = { kind: "idle" } | { kind: "busy" } | { kind: "ok"; text: string } | { kind: "err"; text: string };
@@ -140,12 +157,17 @@ function DialogBody() {
   const [test, setTest] = useState<TestState>({ kind: "idle" });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
+  /** 右侧显示 1Password 条目选择 */
+  const [picker, setPicker] = useState(false);
+  /** 刚从 1Password 填入：认不出类型、条目有没有密码（编辑已有连接时不知道，为 null） */
+  const [opUnknownEngine, setOpUnknownEngine] = useState(false);
+  const [opHasPassword, setOpHasPassword] = useState<boolean | null>(null);
 
   const up = (patch: Partial<Form>) => {
     setForm((f) => {
       const next = { ...f, ...patch };
       // 生产环境默认只读、生产和预发布默认确认写操作，除非用户自己改过开关
-      if (patch.env && !f.readOnlyTouched) next.readOnly = patch.env === "prod";
+      if (patch.env && !f.readOnlyTouched && patch.readOnly === undefined) next.readOnly = patch.env === "prod";
       if (patch.env && !f.confirmTouched) next.confirmWrites = confirmDefault(patch.env);
       return next;
     });
@@ -154,6 +176,7 @@ function DialogBody() {
   };
 
   const pickEngine = (engine: Engine) => {
+    setOpUnknownEngine(false);
     if (engine === form.engine) return;
     up({
       engine,
@@ -168,7 +191,7 @@ function DialogBody() {
   const toUriMode = () => {
     setUri(
       buildUri({
-        engine: form.engine, host: form.host, port: Number(form.port) || DEFAULT_PORT[form.engine], user: form.user,
+        engine: form.engine, host: hostOf(form), port: Number(form.port) || DEFAULT_PORT[form.engine], user: form.user.trim() ? form.user : userOf(form),
         password: form.password, database: form.database, sslMode: form.sslMode, params: form.params, srv: form.srv,
       }),
     );
@@ -197,12 +220,12 @@ function DialogBody() {
   const toConfig = (): ConnectionConfig => ({
     id: editing?.id ?? "",
     engine: form.engine,
-    name: form.name.trim() || (form.engine === "redis" ? form.host : form.database || form.host),
+    name: form.name.trim() || (form.engine === "redis" ? hostOf(form) : form.database.trim() || hostOf(form)),
     group: form.group === NEW_GROUP ? form.newGroup.trim() || t("group.default") : form.group,
     env: form.env,
-    host: form.host.trim(),
+    host: hostOf(form),
     port: Number(form.port) || DEFAULT_PORT[form.engine],
-    user: form.user.trim(),
+    user: userOf(form),
     database: form.database.trim(),
     sslMode: form.sslMode,
     connectTimeout: Number(form.connectTimeout) || 10,
@@ -212,9 +235,41 @@ function DialogBody() {
     params: form.params,
     ...(form.engine === "mongo" ? { srv: form.srv } : {}),
     confirmWrites: form.confirmTouched ? form.confirmWrites : null,
+    op: form.op,
   });
-  // 编辑时密码留空：沿用钥匙串里的
-  const passwordInput = () => (editing && !form.password ? undefined : form.password);
+  // 编辑时密码留空：沿用钥匙串里的；1Password 连接的密码由条目提供
+  const passwordInput = () => (form.op || (editing && !editing.op && !form.password) ? undefined : form.password);
+
+  const fromOnePassword = (p: OpPreview) => {
+    const engine = p.engine ?? form.engine;
+    up({
+      op: p.source,
+      engine,
+      host: p.host,
+      port: String(p.port ?? DEFAULT_PORT[engine]),
+      user: p.user,
+      password: "",
+      database: p.database,
+      sslMode: p.sslMode ?? SSL_DEFAULT[engine],
+      params: p.params,
+      srv: p.srv,
+      name: form.name || p.source.title,
+      // 新建时按条目猜环境（生产库会默认只读、确认写操作）；编辑已有连接时保留用户选的
+      // 认不出环境的远程库也默认只读，表单里能直接关掉
+      ...(editing ? {} : { env: p.env, ...(form.readOnlyTouched ? {} : { readOnly: p.readOnly }) }),
+    });
+    setOpUnknownEngine(!p.engine);
+    setOpHasPassword(p.hasPassword);
+    setInputMode("form");
+    setTab("basic");
+    setPicker(false);
+  };
+
+  const unlinkOnePassword = () => {
+    up({ op: null, password: "" });
+    setOpUnknownEngine(false);
+    setOpHasPassword(null);
+  };
 
   const runTest = async () => {
     setTest({ kind: "busy" });
@@ -238,6 +293,9 @@ function DialogBody() {
     }
   };
 
+  /** 1Password 连接：这些字段以条目为准，表单里只读 */
+  const locked = !!form.op;
+
   const inputCls =
     "h-[34px] rounded-lg border-bd bg-bg dark:bg-bg px-2.5 font-mono text-[12.5px] md:text-[12.5px] shadow-none text-tx";
 
@@ -259,7 +317,45 @@ function DialogBody() {
     </div>
   );
 
-  const field = (id: keyof Form, label: string, span: number, opts: { type?: string; note?: string; ph?: string; disabled?: boolean } = {}) => (
+  /** 1Password 提供的字段：只读，虚线框加锁 */
+  const lockedField = (label: string, span: number, value: React.ReactNode, note?: string, warn?: boolean) => (
+    <div className="flex flex-col gap-1.5" style={{ gridColumn: `span ${span}` }}>
+      <span className="flex items-center gap-[5px] text-xs text-mu">
+        {label}
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" role="img" aria-label={t("op.readOnly")}>
+          <rect x="5" y="11" width="14" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+      </span>
+      <div
+        className={cn(
+          "flex h-[34px] items-center gap-2 overflow-hidden rounded-lg border border-dashed bg-side px-2.5 font-mono text-[12.5px] whitespace-nowrap",
+          warn ? "border-warn" : "border-bd",
+        )}
+      >
+        {value}
+      </div>
+      {note && <span className={cn("text-[11px]", warn ? "text-warn-text" : "text-mu")}>{note}</span>}
+    </div>
+  );
+
+  const field = (id: keyof Form, label: string, span: number, opts: { type?: string; note?: string; ph?: string; disabled?: boolean } = {}) =>
+    locked && LOCKED_FIELDS.has(id) ? (
+      id === "password" ? (
+        lockedField(
+          label,
+          span,
+          <span className="flex items-center gap-2 font-sans text-mu">
+            <KeyIcon className="text-kw" />
+            {opHasPassword === false ? t("op.passwordNone") : t("op.password")}
+          </span>,
+          opHasPassword === false ? t("op.passwordNoneNote") : form.op?.persist ? t("op.passwordSaved") : t("op.passwordNote"),
+          opHasPassword === false,
+        )
+      ) : (
+        lockedField(label, span, <span className="truncate text-tx">{(form[id] as string) || "—"}</span>, opts.note)
+      )
+    ) : (
     <div className="flex flex-col gap-1.5" style={{ gridColumn: `span ${span}` }}>
       <label htmlFor={`f-${id}`} className="text-xs text-mu">
         {label}
@@ -277,7 +373,7 @@ function DialogBody() {
       />
       {opts.note && <span className="text-[11px] text-mu">{opts.note}</span>}
     </div>
-  );
+    );
 
   const seg = <T extends string>(label: string, items: [T, string][], value: T, onPick: (v: T) => void) => (
     <div className="flex items-center gap-2.5">
@@ -317,8 +413,10 @@ function DialogBody() {
       </div>
 
       <div className="flex min-h-0 flex-1">
-        <div className="flex w-[190px] shrink-0 flex-col gap-1 border-r border-bd bg-dlg-side px-2.5 py-3.5">
-          <div className="px-2 pb-1 text-[11px] font-semibold text-mu">{t("dlg.kind")}</div>
+        <div className="flex min-h-0 w-[190px] shrink-0 flex-col gap-1 overflow-y-auto border-r border-bd bg-dlg-side px-2.5 py-3.5">
+          <div className={cn("px-2 pb-1 text-[11px] font-semibold", opUnknownEngine ? "text-warn-text" : "text-mu")}>{t("dlg.kind")}</div>
+          {/* 1Password 条目认不出类型时，用虚线框提示在这里选 */}
+          <div className={cn("flex flex-col gap-1 rounded-[10px]", opUnknownEngine && "border-[1.5px] border-dashed border-warn p-1")}>
           {KINDS.map((k) => {
             const on = k.id === form.engine;
             return (
@@ -340,17 +438,35 @@ function DialogBody() {
               </button>
             );
           })}
+          </div>
           <div className="flex-1" />
+          {!form.op && (
+            <button
+              type="button"
+              onClick={() => {
+                setPicker(false);
+                toUriMode();
+              }}
+              className="h-[34px] rounded-lg border border-dashed border-bd bg-transparent text-mu"
+            >
+              {t("dlg.importUri")}
+            </button>
+          )}
           <button
             type="button"
-            onClick={toUriMode}
-            className="h-[34px] rounded-lg border border-dashed border-bd bg-transparent text-mu"
+            aria-pressed={picker}
+            onClick={() => setPicker((v) => !v)}
+            className={cn("h-[34px] rounded-lg border border-dashed border-bd bg-transparent text-mu", picker && "border-ac text-tx")}
           >
-            {t("dlg.importUri")}
+            {t("dlg.fromOp")}
           </button>
         </div>
 
         <div className="flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-[22px] py-[18px]">
+          {picker ? (
+            <OnePasswordPicker onPick={fromOnePassword} onCancel={() => setPicker(false)} />
+          ) : (
+          <>
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <label htmlFor="f-name" className="text-xs text-mu">
@@ -359,7 +475,7 @@ function DialogBody() {
               <Input
                 id="f-name"
                 value={form.name}
-                placeholder={form.database || form.host || "prod-payment"}
+                placeholder={form.database || hostOf(form)}
                 onChange={(e) => up({ name: e.target.value })}
                 className={cn(inputCls, "font-sans text-[13px] md:text-[13px]")}
               />
@@ -439,14 +555,69 @@ function DialogBody() {
             </TabsList>
 
             <TabsContent value="basic" className="flex flex-col gap-4">
+              {form.op ? (
+                <>
+                <section aria-label={t("op.linkedLabel")} className="flex flex-col gap-2 rounded-[10px] border border-kw/35 bg-kw-soft px-3.5 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <KeyIcon size={15} className="text-kw" />
+                    <span className="min-w-0 truncate">
+                      {t("op.from")}
+                      <b className="font-mono font-semibold">{form.op.title}</b> · {form.op.vaultName}
+                    </span>
+                    {form.op.linkedVault && (
+                      <span className="flex shrink-0 items-center gap-1 rounded-[5px] bg-surf px-[7px] py-px text-[11.5px] text-kw">
+                        <SyncIcon size={11} />
+                        {t("op.viaVault")}
+                      </span>
+                    )}
+                    <div className="flex-1" />
+                    <button type="button" onClick={unlinkOnePassword} className="shrink-0 text-[12.5px] text-kw underline underline-offset-2">
+                      {t("op.unlink")}
+                    </button>
+                  </div>
+                  <span className="text-xs leading-normal text-mu">{t("op.linkedNote")}</span>
+                  <CheckBox
+                    className="self-start"
+                    on={!!form.op.persist}
+                    onChange={(v) => form.op && up({ op: { ...form.op, persist: v } })}
+                    label={t("op.persist")}
+                  />
+                  {form.op.persist &&
+                    (form.env === "prod" ? (
+                      <div role="alert" className="flex items-start gap-2 rounded-lg border border-prod bg-prod-soft px-2.5 py-2 text-[12.5px] leading-normal text-prod">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden className="mt-px shrink-0">
+                          <path d="M12 3l10 18H2z" />
+                          <path d="M12 10v4M12 17.5h.01" />
+                        </svg>
+                        <span>
+                          <b>{t("op.persistProdTitle")}</b>
+                          {t("op.persistProd")}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="pl-[21px] text-xs text-warn-text">{t("op.persistWarn")}</span>
+                    ))}
+                </section>
+                {(opUnknownEngine || opHasPassword === false) && (
+                  <div className="flex items-center gap-2 rounded-lg bg-warn-soft px-3 py-2 text-[12.5px] text-warn-text">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden className="shrink-0">
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="M12 8v5M12 16h.01" />
+                    </svg>
+                    {opUnknownEngine ? t("op.pickEngine") : t("op.noPassword")}
+                  </div>
+                )}
+                </>
+              ) : (
               <div className="flex items-center gap-2.5">
                 {seg(t("dlg.inputMode"), [["form", t("dlg.mode.form")], ["uri", t("dlg.mode.uri")]] as ["form" | "uri", string][], inputMode, (m) =>
                   m === "uri" ? toUriMode() : setInputMode("form"),
                 )}
                 <span className="text-xs text-mu">{t("dlg.modeSync")}</span>
               </div>
+              )}
 
-              {inputMode === "uri" ? (
+              {inputMode === "uri" && !form.op ? (
                 <div className="flex flex-col gap-2">
                   <label htmlFor="f-uri" className="text-xs text-mu">
                     {t("dlg.uriLabel")}
@@ -480,32 +651,28 @@ function DialogBody() {
               ) : (
                 <div className="grid grid-cols-6 gap-3">
                   {form.engine === "mongo" && form.srv ? (
-                    field("host", t("dlg.srvHost"), 6, { note: t("dlg.srvHostNote"), ph: "cluster0.example.mongodb.net" })
+                    field("host", t("dlg.srvHost"), 6, { note: t("dlg.srvHostNote"), ph: "cluster0.example.mongodb.net", disabled: locked })
                   ) : (
                     <>
-                      {field("host", t("dlg.host"), 4, form.engine === "mongo" ? { note: t("dlg.hostsNote") } : {})}
-                      {field("port", t("dlg.port"), 2, { disabled: form.engine === "mongo" && form.host.includes(",") })}
+                      {field("host", t("dlg.host"), 4, { ph: DEFAULT_HOST, disabled: locked, ...(form.engine === "mongo" ? { note: t("dlg.hostsNote") } : {}) })}
+                      {field("port", t("dlg.port"), 2, { disabled: locked || (form.engine === "mongo" && form.host.includes(",")) })}
                     </>
                   )}
-                  {field("user", form.engine === "redis" ? t("dlg.userAcl") : t("dlg.user"), 3, { ph: USER_PH[form.engine] })}
-                  {field("password", t("dlg.password"), 3, {
-                    type: "password",
-                    note: t("dlg.passwordNote"),
-                    ph: editing ? t("dlg.passwordKeep") : undefined,
-                  })}
+                  {field("user", form.engine === "redis" ? t("dlg.userAcl") : t("dlg.user"), 3, { ph: USER_PH[form.engine], disabled: locked })}
+                  {field("password", t("dlg.password"), 3, { type: "password", note: t("dlg.passwordNote"), ph: editing ? t("dlg.passwordKeep") : undefined })}
                   {form.engine === "mongo" ? (
                     <>
                       {paramField("authSource", t("dlg.authSource"), 2, "admin")}
-                      {field("database", t("dlg.defaultDb"), 2)}
+                      {field("database", t("dlg.defaultDb"), 2, { disabled: locked })}
                       {paramField("readPreference", t("dlg.readPref"), 2, "primary")}
                     </>
                   ) : form.engine === "redis" ? (
-                    field("database", t("dlg.dbIndex"), 2, { note: t("dlg.dbIndexNote"), ph: "0" })
+                    field("database", t("dlg.dbIndex"), 2, { note: t("dlg.dbIndexNote"), ph: "0", disabled: locked })
                   ) : form.engine === "postgres" ? (
                     // 不填时 PostgreSQL 连到和用户名同名的库
-                    field("database", t("dlg.databaseOptional"), 3, { note: t("dlg.pgDbNote"), ph: form.user.trim() || "postgres" })
+                    field("database", t("dlg.databaseOptional"), 3, { note: t("dlg.pgDbNote"), ph: userOf(form), disabled: locked })
                   ) : (
-                    field("database", t("dlg.databaseOptional"), 3)
+                    field("database", t("dlg.databaseOptional"), 3, { disabled: locked })
                   )}
                 </div>
               )}
@@ -573,6 +740,8 @@ function DialogBody() {
               </label>
             </TabsContent>
           </Tabs>
+          </>
+          )}
         </div>
       </div>
 

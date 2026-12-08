@@ -10,6 +10,8 @@ export function errorText(e: AppError, t: T): string {
       return t(`error.invalid.${e.reason}`);
     case "keychain":
       return t("error.keychain", { message: e.message });
+    case "onePassword":
+      return t("error.onePassword", { message: e.message });
     case "tlsInit":
       return t("error.tlsInit", { message: e.message });
     case "unknownConnection":
@@ -23,5 +25,5 @@ export function errorText(e: AppError, t: T): string {
 
 /** 连接本身出了问题（而不是 SQL 或输入问题），侧边栏要标成失败 */
 export function isConnectionFailure(e: AppError) {
-  return e.kind === "connection" || e.kind === "tlsInit" || e.kind === "keychain";
+  return e.kind === "connection" || e.kind === "tlsInit" || e.kind === "keychain" || e.kind === "onePassword";
 }

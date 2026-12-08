@@ -13,7 +13,8 @@ use crate::history::{HistoryEntry, HistoryInput, HistoryPage, HistoryQuery, Hist
 use crate::pg::{self, QueryEvent, QuerySummary};
 use crate::results::ResultStore;
 use crate::edit::{self, ApplyFailure, Dialect, Statement, TableEdit};
-use crate::{export, mongo, mysql, pg_meta, redis_kv, secret};
+use crate::{export, mongo, mysql, onepass, pg_meta, redis_kv, secret};
+use onepass::UnlinkMode;
 
 /// 一条已建立的会话，按连接的数据库类型分开
 #[allow(clippy::large_enum_variant)] // 会话都放在 Arc 里，大小差异无所谓
@@ -103,6 +104,13 @@ pub struct SessionEntry {
     used: Instant,
 }
 
+#[derive(Default)]
+struct ConnectionLifecycle {
+    // 每次断开或保存后换一把锁。旧请求即使返回，也不能再登记会话或写入凭据。
+    open_lock: Arc<tokio::sync::Mutex<()>>,
+    credentials: Option<onepass::Cached>,
+}
+
 /// 会话闲置这么久之后再用，先 ping 一下确认连接还在
 const IDLE_CHECK: Duration = Duration::from_secs(15);
 /// 探活最多等这么久（不超过连接超时）
@@ -118,6 +126,11 @@ pub struct AppState {
     pub history: HistoryStore,
     /// 正在进行的导出：任务 id → 取消标记
     pub exports: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// 配置和会话登记共用这把锁；只做内存和配置文件的短操作，不在里面等钥匙串、CLI 或数据库。
+    connections: Mutex<HashMap<String, ConnectionLifecycle>>,
+    /// 每个连接一把钥匙串锁，读、写、删钥匙串时持有，和 connections 不同，不会随断开或保存更换。
+    /// 先拿这把再拿 connections，反过来会死锁。
+    keychain: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// 会话用途：查询（编辑器、表数据浏览）与元数据（对象树、表结构）分开，
@@ -153,19 +166,24 @@ impl AppState {
             results: ResultStore::default(),
             history,
             exports: Mutex::default(),
+            connections: Mutex::default(),
+            keychain: Mutex::default(),
         }
     }
 
     fn live(&self, key: &str) -> Option<Arc<Session>> {
-        self.live_entry(key).map(|(s, _)| s)
+        self.live_entry(key, None).map(|(s, _)| s)
     }
 
     /// 还没断开的会话和它的闲置时长；顺便把取用时间更新为现在
-    fn live_entry(&self, key: &str) -> Option<(Arc<Session>, Duration)> {
+    fn live_entry(&self, key: &str, max_idle: Option<Duration>) -> Option<(Arc<Session>, Duration)> {
         let mut sessions = self.sessions.lock();
         match sessions.get_mut(key) {
             Some(e) if !e.session.is_closed() => {
                 let idle = e.used.elapsed();
+                if max_idle.is_some_and(|max| idle >= max) {
+                    return None;
+                }
                 e.used = Instant::now();
                 Some((e.session.clone(), idle))
             }
@@ -195,9 +213,26 @@ impl AppState {
             .map(|(_, e)| e.session.server_version().to_string())
     }
 
-    fn drop_sessions(&self, id: &str) {
+    fn clear_sessions(&self, id: &str) {
         let prefix = format!("{id}{SEP}");
         self.sessions.lock().retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// 这个连接的钥匙串锁。钥匙串可能弹授权框，等待期间只挡住同一连接的钥匙串操作。
+    async fn keychain_lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.keychain.lock().entry(id.to_string()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    fn connection_for_open<'a>(
+        connections: &'a mut HashMap<String, ConnectionLifecycle>,
+        id: &str,
+        open_lock: &Arc<tokio::sync::Mutex<()>>,
+    ) -> AppResult<&'a mut ConnectionLifecycle> {
+        connections
+            .get_mut(id)
+            .filter(|entry| Arc::ptr_eq(&entry.open_lock, open_lock))
+            .ok_or(AppError::Invalid(Reason::ConnectionChanged))
     }
 
     /// db 为 None 或等于配置里的默认库时用默认库
@@ -208,30 +243,130 @@ impl AppState {
         }
     }
 
+    /// 建立一条新会话。db 非空时连到这个库而不是配置里的默认库。
+    /// 1Password 连接从条目取主机、账号和密码；用的是缓存而认证失败时，重新从 1Password 取一次再试
+    async fn open(
+        &self,
+        cfg: &ConnectionConfig,
+        db: &str,
+        password: Option<&str>,
+        mut cached: Option<onepass::Cached>,
+        open_lock: &Arc<tokio::sync::Mutex<()>>,
+    ) -> AppResult<(Session, Option<(ConnectionConfig, onepass::Cached)>)> {
+        if cfg.op.is_none() || password.is_some() {
+            let mut target = cfg.clone();
+            if !db.is_empty() {
+                target.database = db.to_string();
+            }
+            match Session::connect(&target, password).await {
+                Err(e) if cfg.op.is_some() && onepass::is_auth_error(&e) => cached = None,
+                result => return result.map(|session| (session, None)),
+            }
+        }
+        let source = cfg.op.as_ref().expect("1Password connection");
+        let mut cached = cached.filter(|entry| entry.usable_for(source));
+        loop {
+            let from_cache = cached.is_some();
+            let credentials = match cached.take() {
+                Some(credentials) => credentials,
+                None => onepass::creds(source).await?,
+            };
+            Self::connection_for_open(&mut self.connections.lock(), &cfg.id, open_lock)?;
+            let mut target = cfg.clone();
+            onepass::apply(&mut target, &credentials.creds)?;
+            let mut c = target.clone();
+            if !db.is_empty() {
+                c.database = db.to_string();
+            }
+            match Session::connect(&c, credentials.creds.password.as_deref()).await {
+                Err(e) if from_cache && onepass::is_auth_error(&e) => continue,
+                Err(e) => return Err(e),
+                Ok(s) => return Ok((s, Some((target, credentials)))),
+            }
+        }
+    }
+
     async fn session(&self, id: &str, db: Option<&str>, purpose: Purpose) -> AppResult<(Arc<Session>, String)> {
-        let mut cfg = self.configs.get(id)?;
-        let db = Self::resolve_db(&cfg, db);
-        let key = session_key(id, &db, purpose);
-        if let Some((s, idle)) = self.live_entry(&key) {
+        let open_lock = {
+            let mut connections = self.connections.lock();
+            let cfg = self.configs.get(id)?;
+            if cfg.op.as_ref().is_some_and(|source| self.configs.vault_unlink_pending(source)) {
+                return Err(AppError::Invalid(Reason::VaultUnlinkPending));
+            }
+            let key = session_key(id, &Self::resolve_db(&cfg, db), purpose);
+            let max_idle = (!self.running.lock().contains(&key)).then_some(IDLE_CHECK);
+            if let Some((s, _)) = self.live_entry(&key, max_idle) {
+                return Ok((s, key));
+            }
+            connections.entry(id.to_string()).or_default().open_lock.clone()
+        };
+        let _opening = open_lock.lock().await;
+        let (cfg, db, key, live) = {
+            let mut connections = self.connections.lock();
+            Self::connection_for_open(&mut connections, id, &open_lock)?;
+            let cfg = self.configs.get(id)?;
+            let db = Self::resolve_db(&cfg, db);
+            let key = session_key(id, &db, purpose);
+            let live = self.live_entry(&key, None);
+            (cfg, db, key, live)
+        };
+        if let Some((s, idle)) = live {
             // 正在执行查询的会话不探活：MySQL 的 ping 要等查询结束，而且它正在用说明连接是好的
-            if idle < IDLE_CHECK || self.running.lock().contains(&key) {
-                return Ok((s, key));
-            }
             let limit = PING_TIMEOUT.min(Duration::from_secs(u64::from(s.connect_timeout().max(1))));
-            if matches!(tokio::time::timeout(limit, s.ping()).await, Ok(Ok(()))) {
+            let running = self.running.lock().contains(&key);
+            let alive = idle < IDLE_CHECK || running || matches!(tokio::time::timeout(limit, s.ping()).await, Ok(Ok(())));
+            let mut connections = self.connections.lock();
+            Self::connection_for_open(&mut connections, id, &open_lock)?;
+            if alive {
                 return Ok((s, key));
             }
-            // 探活失败或超时：丢掉旧会话，下面重新连接
             self.evict(&key, &s);
         }
-        if !db.is_empty() {
-            cfg.database = db;
+        let password = {
+            // 保存、删除、取消关联改钥匙串时也拿这把锁，拿到后再确认连接没变，读到的就是当前配置对应的密码
+            let _keychain = self.keychain_lock(id).await;
+            Self::connection_for_open(&mut self.connections.lock(), id, &open_lock)?;
+            match &cfg.op {
+                None => secret::get_password(id)?,
+                Some(source) if source.persist => secret::get_password(id).ok().flatten(),
+                Some(_) => None,
+            }
+        };
+        let cached = Self::connection_for_open(&mut self.connections.lock(), id, &open_lock)?.credentials.take();
+        let (session, verified) = self.open(&cfg, &db, password.as_deref(), cached, &open_lock).await?;
+        let s = Arc::new(session);
+        let Some((target, credentials)) = verified else {
+            Self::connection_for_open(&mut self.connections.lock(), id, &open_lock)?;
+            self.sessions.lock().insert(key.clone(), SessionEntry { session: s.clone(), used: Instant::now() });
+            return Ok((s, key));
+        };
+        let persist = cfg.op.as_ref().is_some_and(|source| source.persist);
+        let moved = cfg.target() != target.target();
+        // 持有钥匙串锁期间，保存、删除、取消关联都改不了这个连接，钥匙串的几步不会和它们交错
+        let _keychain = self.keychain_lock(id).await;
+        Self::connection_for_open(&mut self.connections.lock(), id, &open_lock)?;
+        if moved && persist {
+            // 先移除旧密码，再更新目标。中途出错时也不会把旧密码用于新目标。
+            secret::delete_password(id)?;
         }
-        let password = secret::get_password(id)?;
-        let s = Arc::new(Session::connect(&cfg, password.as_deref()).await?);
-        self.sessions
-            .lock()
-            .insert(key.clone(), SessionEntry { session: s.clone(), used: Instant::now() });
+        let password = credentials.creds.password.clone();
+        {
+            let mut connections = self.connections.lock();
+            let connection = Self::connection_for_open(&mut connections, id, &open_lock)?;
+            if moved {
+                self.configs.sync_endpoint(&target)?;
+                self.clear_sessions(id);
+            }
+            connection.credentials = Some(credentials);
+            self.sessions.lock().insert(key.clone(), SessionEntry { session: s.clone(), used: Instant::now() });
+        }
+        // 目标已经更新，再写入新密码
+        if persist {
+            let _ = match &password {
+                Some(password) => secret::set_password(id, password),
+                None => secret::delete_password(id),
+            };
+        }
         Ok((s, key))
     }
 }
@@ -265,12 +400,14 @@ pub fn list_groups(state: State<'_, AppState>) -> Vec<String> {
 
 #[tauri::command]
 pub fn add_group(state: State<'_, AppState>, name: String) -> AppResult<Vec<String>> {
+    let _changes = state.connections.lock();
     state.configs.add_group(&name)?;
     Ok(state.configs.groups())
 }
 
 #[tauri::command]
 pub fn remove_group(state: State<'_, AppState>, name: String) -> AppResult<Vec<String>> {
+    let _changes = state.connections.lock();
     state.configs.remove_group(&name)?;
     Ok(state.configs.groups())
 }
@@ -281,6 +418,7 @@ pub fn move_connection(
     id: String,
     group: String,
 ) -> AppResult<Vec<String>> {
+    let _changes = state.connections.lock();
     state.configs.set_group(&id, &group)?;
     Ok(state.configs.groups())
 }
@@ -314,10 +452,19 @@ fn resolve_password(input: &ConnectionInput) -> AppResult<Option<String>> {
 
 #[tauri::command]
 pub async fn test_connection(input: ConnectionInput) -> AppResult<TestResult> {
-    input.config.validate()?;
-    let password = resolve_password(&input)?;
+    let mut cfg = input.config.clone();
+    // 1Password 连接：总是取条目的最新内容来测试
+    let password = match &cfg.op {
+        Some(source) => {
+            let credentials = onepass::creds(source).await?;
+            onepass::apply(&mut cfg, &credentials.creds)?;
+            credentials.creds.password
+        }
+        None => resolve_password(&input)?,
+    };
+    cfg.validate()?;
     let t = Instant::now();
-    let s = Session::connect(&input.config, password.as_deref()).await?;
+    let s = Session::connect(&cfg, password.as_deref()).await?;
     let elapsed_ms = t.elapsed().as_millis() as u64;
     Ok(TestResult {
         elapsed_ms,
@@ -339,22 +486,358 @@ pub async fn save_connection(
         cfg.id = uuid::Uuid::new_v4().to_string();
     }
     cfg.validate()?;
+    if cfg.op.is_some() {
+        cfg.params = onepass::safe_params(cfg.engine, &cfg.params);
+    }
+    let _keychain = state.keychain_lock(&cfg.id).await;
+    let prev = state.configs.get(&cfg.id).ok();
+    // 只有条目和目标都没变时，才能保留钥匙串里的副本。
+    let keep_copy = prev.as_ref().is_some_and(|prev| {
+        matches!((&prev.op, &cfg.op), (Some(a), Some(b)) if a.persist && b.persist && a.same_item(b))
+            && prev.target() == cfg.target()
+    });
+    // 密码或配置写入只完成一部分时，也让旧会话失效。
+    state.forget(&cfg.id);
     match &input.password {
+        // 1Password 连接：选了本机保存且条目没换时保留钥匙串里的密码，其余情况删掉
+        // （包括从手动连接改过来的：原来存的密码不再用）。保存的副本在下次连接时从 1Password 取来写入
+        _ if keep_copy => {}
+        _ if cfg.op.is_some() => secret::delete_password(&cfg.id)?,
         Some(p) if p.is_empty() => secret::delete_password(&cfg.id)?,
         Some(p) => secret::set_password(&cfg.id, p)?,
+        None if prev.as_ref().is_some_and(|c| c.op.is_some()) => secret::delete_password(&cfg.id)?,
         None => {}
     }
+    // 再换一次连接状态：等钥匙串期间开始的建连读的是旧配置
+    let mut connections = state.connections.lock();
+    connections.remove(&cfg.id);
+    state.clear_sessions(&cfg.id);
     state.configs.upsert(cfg.clone())?;
-    // 配置变了，旧会话作废，下次使用时按新配置重连。
-    state.drop_sessions(&cfg.id);
     Ok(cfg)
 }
 
 #[tauri::command]
-pub fn delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.drop_sessions(&id);
-    state.configs.remove(&id)?;
-    secret::delete_password(&id)
+pub async fn delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.remove_connection(&id).await
+}
+
+impl AppState {
+    /// 断开会话并换掉连接状态：进行中的建连回来后不能再登记会话或写入凭据
+    fn forget(&self, id: &str) {
+        self.connections.lock().remove(id);
+        self.clear_sessions(id);
+    }
+
+    /// 删除连接：断开会话，删掉配置、内存里的 1Password 内容和钥匙串里的密码
+    async fn remove_connection(&self, id: &str) -> AppResult<()> {
+        let _keychain = self.keychain_lock(id).await;
+        self.forget(id);
+        // 先删密码：删不掉时配置还在，用户可以再删一次
+        secret::delete_password(id)?;
+        let mut connections = self.connections.lock();
+        connections.remove(id);
+        self.clear_sessions(id);
+        self.configs.remove(id)
+    }
+}
+
+// ---------------- 1Password ----------------
+
+#[tauri::command]
+pub async fn op_accounts() -> AppResult<Vec<onepass::OpAccount>> {
+    onepass::accounts().await
+}
+
+#[tauri::command]
+pub async fn op_items(account: String) -> AppResult<Vec<onepass::OpItemSummary>> {
+    onepass::items(&account).await
+}
+
+#[tauri::command]
+pub async fn op_item_engines(account: String) -> AppResult<std::collections::HashMap<String, crate::config::Engine>> {
+    onepass::item_engines(&account).await
+}
+
+// ---------------- 1Password：关联整个保险库 ----------------
+
+/// 同步时跳过的条目
+#[derive(Debug, Serialize)]
+#[serde(tag = "reason", rename_all = "camelCase")]
+pub enum SkipReason {
+    /// 认不出数据库类型（1Password 里没有 Redis / MongoDB 类型，又没有其他线索）
+    UnknownEngine,
+    /// 条目缺必填项，比如没有主机或用户名
+    Invalid { detail: Reason },
+    /// 读取条目失败
+    Failed { error: AppError },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skipped {
+    pub title: String,
+    #[serde(flatten)]
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AddedConn {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSync {
+    pub account: String,
+    pub vault: String,
+    pub vault_name: String,
+    /// 新加入的连接
+    pub added: Vec<AddedConn>,
+    /// 条目没了而移除的连接名
+    pub removed: Vec<String>,
+    pub skipped: Vec<Skipped>,
+    /// 保险库已经不存在或没有访问权限：它的连接都已移除
+    pub lost_access: bool,
+    /// 读取保险库失败（没有改动任何连接）
+    pub error: Option<AppError>,
+}
+
+/// 由条目生成连接配置；认不出类型或缺必填项时返回跳过原因
+fn config_from_item(p: onepass::OpPreview, v: &onepass::LinkedVault) -> Result<ConnectionConfig, SkipReason> {
+    let engine = p.engine.ok_or(SkipReason::UnknownEngine)?;
+    let env = p.env;
+    let cfg = ConnectionConfig {
+        id: uuid::Uuid::new_v4().to_string(),
+        engine,
+        name: p.source.title.clone(),
+        group: v.group.clone(),
+        env,
+        host: p.host,
+        port: p.port.unwrap_or_else(|| engine.default_port()),
+        user: p.user,
+        database: p.database,
+        ssl_mode: p.ssl_mode.unwrap_or(onepass::default_ssl(engine)),
+        connect_timeout: 10,
+        query_timeout: 30,
+        max_rows: 1000,
+        // 生产环境和认不出环境的远程库默认只读
+        read_only: p.read_only,
+        params: p.params,
+        srv: p.srv,
+        confirm_writes: None,
+        op: Some(onepass::OpRef { persist: v.persist, linked_vault: true, ..p.source }),
+    };
+    match cfg.validate() {
+        Ok(()) => Ok(cfg),
+        Err(AppError::Invalid(detail)) => Err(SkipReason::Invalid { detail }),
+        Err(error) => Err(SkipReason::Failed { error }),
+    }
+}
+
+/// 同步排队进行：启动时的自动同步和手动同步撞在一起时，不会把同一个条目加两次
+static VAULT_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+impl AppState {
+    /// 同步一个关联的保险库：新条目加成连接，条目没了的移除，改了名的跟着改
+    async fn sync_vault(&self, v: &onepass::LinkedVault) -> AppResult<VaultSync> {
+        let _turn = VAULT_SYNC.lock().await;
+        let mut out = VaultSync {
+            account: v.account.clone(),
+            vault: v.vault.clone(),
+            vault_name: v.vault_name.clone(),
+            added: vec![],
+            removed: vec![],
+            skipped: vec![],
+            lost_access: false,
+            error: None,
+        };
+        // 排队期间可能已经取消关联了
+        let Some(v) = self.configs.linked_vaults().into_iter()
+            .find(|x| x.account == v.account && x.vault == v.vault && x.pending_unlink.is_none())
+        else {
+            return Ok(out);
+        };
+        let items = match onepass::vault_items(&v.account, &v.vault).await {
+            Ok(list) => list,
+            // 被移出共享保险库或保险库删了：当作里面没有条目，连接全部移除
+            Err(e) if onepass::is_vault_gone(&e) => {
+                out.lost_access = true;
+                vec![]
+            }
+            // 没装 op、1Password 没授权等：这次不动任何连接
+            Err(e) => {
+                out.error = Some(e);
+                return Ok(out);
+            }
+        };
+        let in_vault = |o: &onepass::OpRef| o.account == v.account && o.vault == v.vault;
+        let mut gone = vec![];
+        {
+            let _changes = self.connections.lock();
+            for mut c in self.configs.list() {
+                let Some(o) = c.op.as_mut().filter(|o| o.linked_vault && in_vault(o)) else { continue };
+                match items.iter().find(|i| i.id == o.item) {
+                    None => gone.push(c),
+                    Some(i) if i.title != o.title || i.vault_name != o.vault_name => {
+                        if c.name == o.title {
+                            c.name.clone_from(&i.title);
+                        }
+                        o.title.clone_from(&i.title);
+                        o.vault_name.clone_from(&i.vault_name);
+                        self.configs.upsert(c)?;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        // 删除要等钥匙串，放在全局锁外面
+        for c in gone {
+            self.remove_connection(&c.id).await?;
+            out.removed.push(c.name);
+        }
+        let has_item = |id: &str| self.configs.list().iter().any(|c| {
+            c.op.as_ref().is_some_and(|o| in_vault(o) && o.item == id)
+        });
+        for item in &items {
+            // 已经有连接对应这个条目（包括用户单独关联的）就不再加
+            if has_item(&item.id) {
+                continue;
+            }
+            let cfg = match onepass::preview(&v.account, &v.vault, &item.id).await {
+                Ok(p) => config_from_item(p, &v),
+                Err(error) => Err(SkipReason::Failed { error }),
+            };
+            match cfg {
+                Ok(cfg) => {
+                    let _changes = self.connections.lock();
+                    if has_item(&item.id) {
+                        continue;
+                    }
+                    out.added.push(AddedConn { id: cfg.id.clone(), name: cfg.name.clone() });
+                    self.configs.upsert(cfg)?;
+                }
+                Err(reason) => out.skipped.push(Skipped { title: item.title.clone(), reason }),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[tauri::command]
+pub fn op_linked_vaults(state: State<'_, AppState>) -> Vec<onepass::LinkedVault> {
+    state.configs.linked_vaults()
+}
+
+/// 关联整个保险库并立即同步一次；已经关联过的更新设置后同步
+#[tauri::command]
+pub async fn op_link_vault(state: State<'_, AppState>, vault: onepass::LinkedVault) -> AppResult<VaultSync> {
+    let mut vault = vault;
+    if vault.group.trim().is_empty() {
+        vault.group.clone_from(&vault.vault_name);
+    }
+    {
+        let _turn = VAULT_SYNC.lock().await;
+        let _changes = state.connections.lock();
+        let linked = state.configs.linked_vaults();
+        let previous = linked.iter().find(|v| v.account == vault.account && v.vault == vault.vault);
+        if previous.is_some_and(|v| v.pending_unlink.is_some()) {
+            return Err(AppError::Invalid(Reason::VaultUnlinkPending));
+        }
+        vault.pending_unlink = None;
+        vault.created_group = previous.is_some_and(|v| v.group == vault.group && v.created_group)
+            || !state.configs.groups().contains(&vault.group);
+        state.configs.link_vault(vault.clone())?;
+    }
+    state.sync_vault(&vault).await
+}
+
+#[tauri::command]
+pub async fn op_unlink_vault(state: State<'_, AppState>, account: String, vault: String, mode: UnlinkMode) -> AppResult<()> {
+    // 和同步排同一个队：同步等 1Password 返回时取消关联的话，同步回来会把连接又加回去
+    let _turn = VAULT_SYNC.lock().await;
+    let linked = |c: &ConnectionConfig| c.op.as_ref().is_some_and(|o| o.linked_vault && o.account == account && o.vault == vault);
+    // 只有关联时新建的分组才可能删，用户原有的同名分组不动
+    let (group, affected) = {
+        let mut connections = state.connections.lock();
+        let group = state.configs.linked_vaults().into_iter().find(|v| v.account == account && v.vault == vault && v.created_group).map(|v| v.group);
+        // 先标记进行中：之后这些连接都连不上，中途失败可以重试
+        state.configs.begin_unlink_vault(&account, &vault, mode)?;
+        let affected: Vec<String> = state.configs.list().into_iter().filter(|c| linked(c)).map(|c| c.id).collect();
+        for id in &affected {
+            connections.remove(id);
+            state.clear_sessions(id);
+        }
+        (group, affected)
+    };
+    // 钥匙串操作不占全局锁，每个连接只拿自己的钥匙串锁
+    for id in affected {
+        match mode {
+            UnlinkMode::Delete => state.remove_connection(&id).await?,
+            UnlinkMode::LinkItems => {
+                let _changes = state.connections.lock();
+                let Some(mut c) = state.configs.get(&id).ok().filter(|c| linked(c)) else { continue };
+                if let Some(source) = c.op.as_mut() {
+                    source.linked_vault = false;
+                }
+                state.configs.upsert(c)?;
+            }
+            UnlinkMode::Detach => {
+                // 配置里本来就存着最近一次从 1Password 取到的主机等信息，直接留用
+                // 先删掉钥匙串里的密码，成了才改配置：
+                // 钥匙串删不掉时连接还保持关联状态，重试取消关联时还会处理它，普通连接也读不到旧密码
+                let _keychain = state.keychain_lock(&id).await;
+                secret::delete_password(&id)?;
+                let mut connections = state.connections.lock();
+                let Some(mut c) = state.configs.get(&id).ok().filter(|c| linked(c)) else { continue };
+                connections.remove(&id);
+                state.clear_sessions(&id);
+                c.op = None;
+                state.configs.upsert(c)?;
+            }
+        }
+    }
+    let _changes = state.connections.lock();
+    state.configs.unlink_vault(&account, &vault)?;
+    // 关联时新建的分组空了（连接删了或被挪去别的分组）就一并删掉；里面还有连接则保留
+    if let Some(g) = group.filter(|g| !g.is_empty())
+        && !state.configs.list().iter().any(|c| c.group == g)
+    {
+        let _ = state.configs.remove_group(&g);
+    }
+    Ok(())
+}
+
+/// 同步一个关联的保险库（分组上的同步按钮）
+#[tauri::command]
+pub async fn op_sync_vault(state: State<'_, AppState>, account: String, vault: String) -> AppResult<VaultSync> {
+    let v = state
+        .configs
+        .linked_vaults()
+        .into_iter()
+        .find(|v| v.account == account && v.vault == vault)
+        .ok_or_else(|| AppError::UnknownConnection(vault.clone()))?;
+    state.sync_vault(&v).await
+}
+
+#[tauri::command]
+pub async fn op_status() -> onepass::OpStatus {
+    onepass::status().await
+}
+
+/// 同步所有关联的保险库（手动点同步，或设置里打开了启动时同步）
+#[tauri::command]
+pub async fn op_sync_vaults(state: State<'_, AppState>) -> AppResult<Vec<VaultSync>> {
+    let mut out = vec![];
+    for v in state.configs.linked_vaults().into_iter().filter(|v| v.pending_unlink.is_none()) {
+        out.push(state.sync_vault(&v).await?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn op_preview(account: String, vault: String, item: String) -> AppResult<onepass::OpPreview> {
+    onepass::preview(&account, &vault, &item).await
 }
 
 #[derive(Debug, Serialize)]
@@ -373,7 +856,9 @@ pub async fn connect(state: State<'_, AppState>, id: String) -> AppResult<Connec
 
 #[tauri::command]
 pub fn disconnect(state: State<'_, AppState>, id: String) {
-    state.drop_sessions(&id);
+    let mut connections = state.connections.lock();
+    connections.remove(&id);
+    state.clear_sessions(&id);
 }
 
 struct RunningGuard<'a> {
@@ -1040,18 +1525,27 @@ pub async fn export_run(
     use std::sync::atomic::{AtomicBool, Ordering};
     use export::{Format, Out, make_sink, md_widths};
 
+    if path.is_none() && (spec.format == Format::Xlsx || matches!(source, ExportSource::Table { .. })) {
+        return Err(AppError::Io("only in-memory results can be copied to the clipboard".into()));
+    }
+    // 同目录的临时文件写完再发布。所有格式都写入已打开的文件，不重新按路径打开。
+    let tmp = path.as_deref().map(|path| {
+        let parent = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        tempfile::Builder::new().prefix(".mooring-").tempfile_in(parent)
+    }).transpose()?;
+    let out = || -> AppResult<Out> {
+        Ok(match &tmp {
+            Some(file) => Out::File(file.as_file().try_clone()?),
+            None => Out::Memory,
+        })
+    };
     let job_id = uuid::Uuid::new_v4().to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     state.exports.lock().insert(job_id.clone(), cancel.clone());
     let _ = on_event.send(ExportEvent::Started { job_id: job_id.clone() });
-    let out = || match &path {
-        Some(p) => Out::File(std::path::PathBuf::from(p)),
-        None => Out::Memory,
-    };
-    if path.is_none() && (spec.format == Format::Xlsx || matches!(source, ExportSource::Table { .. })) {
-        state.exports.lock().remove(&job_id);
-        return Err(AppError::Io("only in-memory results can be copied to the clipboard".into()));
-    }
 
     let mut rows = 0u64;
     let mut last = Instant::now();
@@ -1076,7 +1570,7 @@ pub async fn export_run(
                     });
                     md_widths(&cols, v.iter().map(|r| &r[..]))
                 });
-                let mut sink = make_sink(&spec, &cols, out(), widths)?;
+                let mut sink = make_sink(&spec, &cols, out()?, widths)?;
                 let mut err = None;
                 rs.each(start, end, |r| {
                     if cancel.load(Ordering::Relaxed) {
@@ -1108,7 +1602,7 @@ pub async fn export_run(
                     &s,
                     &sql,
                     |cols| {
-                        *sink.lock() = Some(make_sink(&spec, &cols, out(), None)?);
+                        *sink.lock() = Some(make_sink(&spec, &cols, out()?, None)?);
                         Ok(())
                     },
                     |r| {
@@ -1142,17 +1636,18 @@ pub async fn export_run(
             if let Some(text) = done.text {
                 set_clipboard(text)?;
             }
+            if let (Some(tmp), Some(path)) = (tmp, path) {
+                match std::fs::metadata(&path) {
+                    Ok(metadata) => tmp.as_file().set_permissions(metadata.permissions())?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                tmp.persist(path).map_err(|e| e.error)?;
+            }
             Ok(ExportResult { rows, bytes: done.bytes, cancelled: false })
         }
-        other => {
-            if let Some(p) = &path {
-                let _ = std::fs::remove_file(p);
-            }
-            match other {
-                Err(e) if !cancelled => Err(e),
-                _ => Ok(ExportResult { rows, bytes: 0, cancelled: true }),
-            }
-        }
+        Err(e) if !cancelled => Err(e),
+        _ => Ok(ExportResult { rows, bytes: 0, cancelled: true }),
     }
 }
 
@@ -1278,4 +1773,78 @@ pub async fn mongo_indexes(state: State<'_, AppState>, conn_id: String, database
 pub async fn mongo_schema(state: State<'_, AppState>, conn_id: String, database: String, collection: String, sample: u32) -> AppResult<mongo::SchemaResult> {
     let s = mongo_session(&state, &conn_id).await?;
     mongo::schema(s.mongo()?, &database, &collection, sample).await
+}
+
+#[cfg(test)]
+mod vault_tests {
+    use super::*;
+    use crate::config::Env;
+
+    fn preview(title: &str, engine: Option<Engine>, user: &str) -> onepass::OpPreview {
+        onepass::OpPreview {
+            source: onepass::OpRef {
+                account: "a".into(),
+                vault: "v".into(),
+                item: "i".into(),
+                title: title.into(),
+                vault_name: "Team".into(),
+                persist: false,
+                linked_vault: false,
+            },
+            engine,
+            host: "db.example.com".into(),
+            port: None,
+            user: user.into(),
+            database: String::new(),
+            ssl_mode: None,
+            params: vec![],
+            srv: false,
+            has_password: true,
+            env: onepass::named_env(title, "Team", "db.example.com").unwrap_or(Env::Dev),
+            read_only: true,
+        }
+    }
+
+    fn vault(persist: bool) -> onepass::LinkedVault {
+        onepass::LinkedVault { account: "a".into(), vault: "v".into(), vault_name: "Team".into(), group: "Team".into(), persist, created_group: true, pending_unlink: None }
+    }
+
+    #[test]
+    fn retired_open_cannot_register_for_the_replacement() {
+        let mut connections: HashMap<String, ConnectionLifecycle> = HashMap::new();
+        let before = connections.entry("a".into()).or_default().open_lock.clone();
+        connections.remove("a");
+        let after = connections.entry("a".into()).or_default().open_lock.clone();
+        assert!(matches!(
+            AppState::connection_for_open(&mut connections, "a", &before),
+            Err(AppError::Invalid(Reason::ConnectionChanged))
+        ));
+        assert!(AppState::connection_for_open(&mut connections, "a", &after).is_ok());
+    }
+
+    #[test]
+    fn names_env() {
+        assert_eq!(onepass::named_env("orders-prod", "Team", "h"), Some(Env::Prod));
+        assert_eq!(onepass::named_env("订单库", "生产数据库", "h"), Some(Env::Prod));
+        assert_eq!(onepass::named_env("orders", "Staging", "h"), Some(Env::Pre));
+        assert_eq!(onepass::named_env("orders QA", "Team", "h"), Some(Env::Test));
+        assert_eq!(onepass::named_env("orders", "Team", "localhost"), Some(Env::Local));
+        assert_eq!(onepass::named_env("orders", "Team", "10.0.0.1"), None);
+    }
+
+    #[test]
+    fn builds_config_from_item() {
+        let c = config_from_item(preview("pay-prod", Some(Engine::Postgres), "app"), &vault(true)).unwrap();
+        assert_eq!((c.port, c.group.as_str(), c.env, c.read_only), (5432, "Team", Env::Prod, true));
+        let o = c.op.unwrap();
+        assert!(o.persist && o.linked_vault);
+        assert!(matches!(config_from_item(preview("x", None, "u"), &vault(false)), Err(SkipReason::UnknownEngine)));
+        // PostgreSQL 必须有用户名
+        assert!(matches!(
+            config_from_item(preview("x", Some(Engine::Postgres), ""), &vault(false)),
+            Err(SkipReason::Invalid { detail: Reason::UserRequired })
+        ));
+        // Redis 不需要
+        assert!(config_from_item(preview("cache", Some(Engine::Redis), ""), &vault(false)).is_ok());
+    }
 }

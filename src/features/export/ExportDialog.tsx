@@ -183,6 +183,7 @@ function ExportBody({ req }: { req: ExportRequest }) {
       sel("enc", "export.opt.encoding", opts.encoding, [["utf8-bom", t("export.enc.bom")], ["utf8", "UTF-8"], ["gbk", "GBK"]], (v) => set("encoding", v as ExportOptions["encoding"]), "export.opt.encodingNote"),
       sel("nul", "export.opt.nullAs", opts.nullAs, [["", t("export.null.empty")], ["NULL", "NULL"], ["\\N", "\\N"]], (v) => set("nullAs", v as ExportOptions["nullAs"])),
       chk("head", t("export.opt.header"), opts.header, (v) => set("header", v)),
+      chk("formula", t("export.opt.safeFormulas"), opts.safeFormulas, (v) => set("safeFormulas", v), "export.opt.safeFormulasNote"),
     ],
     json: [
       sel("shape", "export.opt.shape", opts.ndjson ? "nd" : "arr", [["arr", t("export.shape.array")], ["nd", t("export.shape.ndjson")]], (v) => set("ndjson", v === "nd")),

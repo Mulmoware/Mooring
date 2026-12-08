@@ -23,6 +23,96 @@ export interface ConnectionConfig {
   srv?: boolean;
   /** 写操作执行前二次确认；没设置过（null）时生产、预发布确认 */
   confirmWrites?: boolean | null;
+  /** 来自 1Password 的连接：主机、端口、用户名、数据库、密码以条目为准，这里的只是显示用的副本 */
+  op?: OpRef | null;
+}
+
+/** 1Password 条目引用 */
+export interface OpRef {
+  account: string;
+  vault: string;
+  item: string;
+  title: string;
+  vaultName: string;
+  /** 在本机钥匙串保存一份密码，启动后连接不用再找 1Password 授权 */
+  persist?: boolean;
+  /** 通过「关联整个保险库」自动加入，随保险库同步 */
+  linkedVault?: boolean;
+}
+
+/** 关联的整个保险库 */
+export interface LinkedVault {
+  account: string;
+  vault: string;
+  vaultName: string;
+  /** 自动加入的连接放进这个分组；留空用保险库名 */
+  group: string;
+  persist: boolean;
+  /** 分组是关联时新建的（后端填）；取消关联后空了会删掉 */
+  createdGroup?: boolean;
+  pendingUnlink?: UnlinkMode;
+}
+
+export type SkipReason =
+  | { reason: "unknownEngine" }
+  | { reason: "invalid"; detail: Reason }
+  | { reason: "failed"; error: AppError };
+
+/** 一个保险库的同步结果 */
+export interface VaultSync {
+  account: string;
+  vault: string;
+  vaultName: string;
+  added: { id: string; name: string }[];
+  removed: string[];
+  skipped: ({ title: string } & SkipReason)[];
+  /** 保险库已不存在或没有访问权限：它的连接都已移除 */
+  lostAccess: boolean;
+  /** 读取失败，没有改动任何连接 */
+  error: AppError | null;
+}
+
+/** 1Password CLI 的安装位置和版本；没找到时都为 null */
+export interface OpStatus {
+  path: string | null;
+  version: string | null;
+}
+
+export interface OpAccount {
+  id: string;
+  url: string;
+  email: string;
+}
+
+/** 取消关联保险库时自动加入的连接怎么处理 */
+export type UnlinkMode = "detach" | "linkItems" | "delete";
+
+export interface OpItemSummary {
+  id: string;
+  title: string;
+  vault: string;
+  vaultName: string;
+  /** 服务器地址（1Password 列表里的附加信息） */
+  host: string;
+}
+
+/** 选中 1Password 条目后填进表单的内容（不含密码） */
+export interface OpPreview {
+  source: OpRef;
+  /** 认不出数据库类型时为 null */
+  engine: Engine | null;
+  host: string;
+  port: number | null;
+  user: string;
+  database: string;
+  sslMode: SslMode | null;
+  params: [string, string][];
+  srv: boolean;
+  hasPassword: boolean;
+  /** 按条目名、保险库名和主机猜的环境 */
+  env: Env;
+  /** 建议默认只读：生产环境或认不出环境的远程库 */
+  readOnly: boolean;
 }
 
 export interface ConnectionInfo extends ConnectionConfig {
@@ -76,11 +166,14 @@ export type Reason =
   | "noRowKey"
   | "rowNotMatched"
   | "badDocument"
-  | "aggWrite";
+  | "aggWrite"
+  | "opNotInstalled"
+  | "connectionChanged"
+  | "vaultUnlinkPending";
 
 export type AppError =
   | DbError
-  | { kind: "connection" | "tlsInit" | "keychain" | "io" | "client"; message: string }
+  | { kind: "connection" | "tlsInit" | "keychain" | "onePassword" | "io" | "client"; message: string }
   | { kind: "invalid"; reason: Reason }
   | { kind: "unknownConnection" }
   | { kind: "unknownResult" };
@@ -337,6 +430,7 @@ export interface ExportSpec {
   encoding: TextEncoding;
   nullAs: string;
   header: boolean;
+  safeFormulas: boolean;
   ndjson: boolean;
   indent: boolean;
   bigAsString: boolean;
