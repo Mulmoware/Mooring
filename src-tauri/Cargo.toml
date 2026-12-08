@@ -1,6 +1,6 @@
 [package]
 name = "mooring"
-version = "0.1.2"
+version = "0.2.0"
 description = "Mooring database client"
 license = "Apache-2.0"
 repository = "https://github.com/Mulmoware/Mooring"

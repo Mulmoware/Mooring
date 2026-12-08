@@ -1,14 +1,14 @@
 {
-  "version": "0.1.2",
-  "notes": "{\"zh-Hans\": [[\"fixed\", \"修复表格有时显示模糊的问题\"]], \"zh-Hant\": [[\"fixed\", \"修正表格有時顯示模糊的問題\"]], \"en\": [[\"fixed\", \"Fixed the table grid sometimes looking blurry\"]]}",
-  "pub_date": "2026-12-07T07:50:53Z",
+  "version": "0.2.0",
+  "notes": "{\"zh-Hans\": [[\"new\", \"可以把 1Password 里的数据库条目当连接用：单独添加条目，或关联整个保险库自动同步\"], [\"new\", \"侧边栏的连接显示数据库的官方图标\"], [\"improved\", \"闲置的连接再用之前先探活，断了自动重连（比如 VPN 断开又连上之后）\"], [\"improved\", \"⌘W 关闭当前标签页，不再关闭窗口\"], [\"security\", \"PostgreSQL 只读连接由服务端强制只读；Redis 只读按服务端的命令标记判断\"], [\"security\", \"CSV 导出默认防公式注入；导出先写临时文件，失败不会覆盖原文件\"]], \"zh-Hant\": [[\"new\", \"可以把 1Password 裡的資料庫項目當連線使用：單獨加入項目，或關聯整個保險庫自動同步\"], [\"new\", \"側邊欄的連線顯示資料庫的官方圖示\"], [\"improved\", \"閒置的連線再次使用前先探測，斷線時自動重新連線（例如 VPN 斷開又連上之後）\"], [\"improved\", \"⌘W 關閉目前的分頁，不再關閉視窗\"], [\"security\", \"PostgreSQL 唯讀連線由伺服器強制唯讀；Redis 唯讀依伺服器的指令標記判斷\"], [\"security\", \"CSV 匯出預設防公式注入；匯出先寫入暫存檔，失敗不會覆蓋原檔案\"]], \"en\": [[\"new\", \"Use 1Password Database items as connections: add single items, or link a whole vault and keep it in sync\"], [\"new\", \"Connections in the sidebar show each database's official logo\"], [\"improved\", \"Idle connections are checked before reuse and reconnect on their own, for example after a VPN drop\"], [\"improved\", \"⌘W closes the current tab instead of the window\"], [\"security\", \"Read-only PostgreSQL connections are enforced by the server; Redis read-only checks the server's command flags\"], [\"security\", \"CSV exports guard against formula injection by default; exports go to a temporary file first, so a failed export never overwrites your file\"]]}",
+  "pub_date": "2026-12-08T12:31:28Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1dabnNxbzI3TkJUNTlkVXJneFh1TExJaVRHWGtlaEZWNGlPVFhBZ1pOQ01kSmlwRFRmMnMyYlJ2VER6dytqZ2xVODBUUTBnRlhMZnFUckZBNjBlTFFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjI5ODI0CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4xLjIKSnVLbmhRTGovSWJSbDJBRFlYMjZxR1IrUEJaUTVuQU1yd0V6cTlKL3pYZWNTVGRqOVlDODEzNS9HNG4vTnBDWWEwSjdnUHFOV3RMdWo2d0lyOTBHQXc9PQo=",
-      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.1.2/Mooring_0.1.2_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1p3b3p0Z3RNclNEK1A0c1NPd1Y4YlRrSjVBWC9wUnhsWGJJcmxnejV4bkltbkpFdkFXeTI4OXQ3NEhYQ2RoWUxmNmhtQ2ltYk5ZUkxobDlpVmdYQWdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzMzMDU4CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4yLjAKRGtvMTZmUFFNSmY0SDZINFA3ZXFJa1paenFONFRuKy9KWWloWGhxcmMxUVNzTlRaQldKdmR4Ukk3VTY0YnlqQ1NMcngyWWxFdmcvU2sxZnpaTzRzQVE9PQo=",
+      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.2.0/Mooring_0.2.0_aarch64.app.tar.gz"
     }
   },
   "mooring": {
-    "size": 9347689
+    "size": 9566552
   }
 }
