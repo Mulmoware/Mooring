@@ -117,7 +117,8 @@ fn split_public(s: &str) -> Vec<(&str, bool)> {
         }
         let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'"' || b[i - 1] == b'.');
         let at_str_start = in_str && i > 0 && b[i - 1] == b'\'';
-        if s[i..].starts_with(P) && prev_ok && (!in_str || at_str_start) {
+        // 按字节比较：i 可能落在中文等多字节字符中间，不能按 &str 切片
+        if b[i..].starts_with(P.as_bytes()) && prev_ok && (!in_str || at_str_start) {
             if i > last {
                 out.push((&s[last..i], false));
             }
@@ -344,6 +345,10 @@ mod tests {
         l.push_sch("CREATE INDEX i ON public.orders USING btree (id)");
         assert_eq!(l.parts.len(), 3);
         assert_eq!(l.full_text(), "CREATE INDEX i ON public.orders USING btree (id)");
+        // 中文注释：不能在多字节字符中间切
+        let parts = split_public("COMMENT ON TABLE public.t IS '联盟管理员 public.x'");
+        assert_eq!(parts.iter().filter(|p| p.1).count(), 1);
+        assert_eq!(parts.iter().map(|p| p.0).collect::<String>(), "COMMENT ON TABLE public.t IS '联盟管理员 public.x'");
     }
 
     #[test]

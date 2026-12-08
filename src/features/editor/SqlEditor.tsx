@@ -28,7 +28,12 @@ const theme = EditorView.theme({
   ".cm-lineNumbers .cm-gutterElement": { minWidth: "34px", paddingRight: "14px", textAlign: "right" },
   ".cm-activeLine": { backgroundColor: "var(--cur)" },
   ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--mu)" },
-  ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": { backgroundColor: "var(--sel) !important" },
+  // 选区画在文字下面一层，当前行的底色会把它盖住；有选区时不画当前行底色。
+  // 选区用强调色调出来，深浅主题下都看得清
+  "&.cm-has-selection .cm-activeLine": { backgroundColor: "transparent" },
+  ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
+    backgroundColor: "color-mix(in srgb, var(--ac) 32%, var(--surf)) !important",
+  },
   ".cm-matchingBracket": { backgroundColor: "var(--ac-soft)", outline: "none" },
   ".cm-error-mark": { textDecoration: "underline wavy var(--prod)", textUnderlineOffset: "3px" },
   ".cm-error-line": { backgroundColor: "var(--prod-soft)" },
@@ -129,6 +134,9 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
       highlightActiveLineGutter(),
       history(),
       drawSelection(),
+      EditorView.editorAttributes.compute(["selection"], (st) =>
+        st.selection.ranges.some((r) => !r.empty) ? { class: "cm-has-selection" } : ({} as Record<string, string>),
+      ),
       bracketMatching(),
       sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
       syntaxHighlighting(highlight),

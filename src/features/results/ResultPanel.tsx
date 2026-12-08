@@ -3,7 +3,7 @@ import { CanvasGrid } from "@/grid/CanvasGrid";
 import { useT, type T } from "@/i18n";
 import { errorText } from "@/lib/errors";
 import type { AppError } from "@/lib/types";
-import { actions, type ConnState, type RunState, type Tab } from "@/store";
+import { actions, type BatchItem, type BatchState, type ConnState, type RunState, type Tab } from "@/store";
 import { guessTable, selectedRows, setSelectedRows } from "@/features/export/model";
 
 /** PostgreSQL 的 position 按字符（码点）计数，转成 JS 字符串的 UTF-16 下标 */
@@ -35,8 +35,15 @@ export function LockIcon() {
   );
 }
 
-function ResultHeader({ run, conn, t, onExport }: { run: RunState; conn: ConnState | undefined; t: T; onExport?: () => void }) {
+function ResultHeader({ run, batch, conn, t, onExport }: { run: RunState; batch?: BatchState; conn: ConnState | undefined; t: T; onExport?: () => void }) {
   let metaText = "";
+  if (batch) {
+    const count = (k: string) => batch.items.filter((i) => i.run.kind === k).length;
+    const ok = count("done");
+    const failed = count("error") + count("cancelled");
+    const ms = batch.items.reduce((a, i) => a + (i.run.kind === "done" ? i.run.summary.elapsedMs : i.run.kind === "error" || i.run.kind === "cancelled" ? i.run.elapsedMs : 0), 0);
+    metaText = t("batch.summary", { n: batch.items.length, ok, failed, ms });
+  }
   if (run.kind === "running") metaText = run.rows ? t("result.streaming", { n: run.rows }) : t("result.running");
   if (run.kind === "done")
     metaText = run.summary.returnsRows
@@ -46,7 +53,9 @@ function ResultHeader({ run, conn, t, onExport }: { run: RunState; conn: ConnSta
   return (
     <div className="flex h-9 shrink-0 items-center gap-3.5 border-b border-bd px-3.5">
       <span className="font-semibold">{t("result.title")}</span>
-      {metaText && <span className="text-mu">{metaText}</span>}
+      {run.kind === "done" && <StatusMark ok />}
+      {run.kind === "error" && <StatusMark ok={false} />}
+      {metaText && <span className={run.kind === "error" ? "text-prod" : "text-mu"}>{metaText}</span>}
       {run.kind === "done" && run.summary.truncated && (
         <span className="rounded-[5px] bg-warn-soft px-2 py-0.5 text-[11px] text-warn-text">
           {t("result.truncated", { n: run.summary.rows })}
@@ -106,49 +115,47 @@ export function ErrorCard({ error, sql, offset, elapsedMs, t }: { error: AppErro
   );
 }
 
-export function ResultPanel({ tab, conn }: { tab: Tab; conn: ConnState | undefined }) {
-  const t = useT();
-  const run = tab.run;
-  const elapsed = useElapsed(run.kind === "running" ? run.startedAt : null);
+type ItemRun = BatchItem["run"];
 
-  let body: React.ReactNode = null;
+/** 一条语句的结果区：表格、成功信息、报错、进度或已取消 */
+function RunBody({ run, sql, tab, conn, t, onRerun }: { run: ItemRun; sql: string; tab: Tab; conn: ConnState | undefined; t: T; onRerun: () => void }) {
+  const elapsed = useElapsed(run.kind === "running" ? run.startedAt : null);
   switch (run.kind) {
     case "idle":
-      body = (
+      return (
         <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-mu">
           <span>{t("result.idle1", { key: "⌘↵" })}</span>
           <span className="text-xs">{t("result.idle2")}</span>
         </div>
       );
-      break;
+    case "skipped":
+      return <div className="flex flex-1 items-center justify-center text-mu">{t("batch.skippedNote")}</div>;
     case "running":
-      body =
-        run.resultId && run.columns && run.rows > 0 ? (
-          <CanvasGrid resultId={run.resultId} columns={run.columns} rowCount={run.rows} />
-        ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3.5">
-            <div
-              className="h-1.5 w-[360px] animate-[mooring-slide_.8s_linear_infinite] rounded-[3px] bg-side"
-              style={{
-                backgroundImage: "repeating-linear-gradient(90deg, var(--ac) 0 20px, transparent 20px 40px)",
-                backgroundSize: "40px 6px",
-              }}
-            />
-            <div className="font-mono text-[22px] font-semibold">{t("result.seconds", { s: elapsed.toFixed(1) })}</div>
-            <div className="text-mu">{t("result.waiting")}</div>
-            <button
-              type="button"
-              onClick={() => void actions.cancel(tab.id)}
-              className="h-8 rounded-lg border border-prod bg-transparent px-4 text-prod"
-            >
-              {t("toolbar.cancel")}
-            </button>
-            <div className="text-xs text-mu">{t("result.cancelNote")}</div>
-          </div>
-        );
-      break;
+      return run.resultId && run.columns && run.rows > 0 ? (
+        <CanvasGrid resultId={run.resultId} columns={run.columns} rowCount={run.rows} />
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3.5">
+          <div
+            className="h-1.5 w-[360px] animate-[mooring-slide_.8s_linear_infinite] rounded-[3px] bg-side"
+            style={{
+              backgroundImage: "repeating-linear-gradient(90deg, var(--ac) 0 20px, transparent 20px 40px)",
+              backgroundSize: "40px 6px",
+            }}
+          />
+          <div className="font-mono text-[22px] font-semibold">{t("result.seconds", { s: elapsed.toFixed(1) })}</div>
+          <div className="text-mu">{t("result.waiting")}</div>
+          <button
+            type="button"
+            onClick={() => void actions.cancel(tab.id)}
+            className="h-8 rounded-lg border border-prod bg-transparent px-4 text-prod"
+          >
+            {t("toolbar.cancel")}
+          </button>
+          <div className="text-xs text-mu">{t("result.cancelNote")}</div>
+        </div>
+      );
     case "done":
-      body = run.summary.returnsRows ? (
+      return run.summary.returnsRows ? (
         <CanvasGrid
           resultId={run.summary.resultId}
           columns={run.summary.columns}
@@ -157,8 +164,9 @@ export function ResultPanel({ tab, conn }: { tab: Tab; conn: ConnState | undefin
         />
       ) : (
         <div className="flex flex-col gap-2 p-7">
-          <b className="text-[15px] font-semibold">
-            {t("result.statementOk", { cmd: tab.sql.trim().match(/^\w+/)?.[0]?.toUpperCase() ?? t("result.statement") })}
+          <b className="flex items-center gap-2 text-[15px] font-semibold">
+            <StatusMark ok />
+            {t("result.statementOk", { cmd: commandOf(sql) ?? t("result.statement") })}
             {run.summary.affected !== null ? t("result.affected", { n: run.summary.affected }) : ""}
           </b>
           <span className="text-mu">
@@ -167,38 +175,151 @@ export function ResultPanel({ tab, conn }: { tab: Tab; conn: ConnState | undefin
           </span>
         </div>
       );
-      break;
     case "error":
-      body = (
+      return (
         <div className="flex flex-1 flex-col gap-3 overflow-auto px-[18px] py-4">
-          <ErrorCard error={run.error} sql={run.sql} offset={run.offset} elapsedMs={run.elapsedMs} t={t} />
+          <ErrorCard error={run.error} sql={run.sql} offset={tab.batch ? 0 : run.offset} elapsedMs={run.elapsedMs} t={t} />
           {run.error.kind === "db" && (run.error.code === "25006" || run.error.code === "1792") && (
             <div className="text-xs text-mu">{t("result.readOnlyRejected")}</div>
           )}
         </div>
       );
-      break;
     case "cancelled":
-      body = (
+      return (
         <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-mu">
           <div className="text-[15px] font-semibold text-tx">{t("result.cancelled")}</div>
           <div>{t("result.cancelledMeta", { s: (run.elapsedMs / 1000).toFixed(1) })}</div>
-          <button
-            type="button"
-            onClick={() => void actions.run(tab.id, tab.sql)}
-            className="h-[30px] rounded-lg border border-bd bg-transparent px-3.5 text-tx"
-          >
+          <button type="button" onClick={onRerun} className="h-[30px] rounded-lg border border-bd bg-transparent px-3.5 text-tx">
             {t("result.rerun")}
           </button>
         </div>
       );
-      break;
   }
+}
+
+function commandOf(sql: string): string | undefined {
+  return sql
+    .replace(/^(\s*(--[^\n]*\n|\/\*[\s\S]*?\*\/))*/, "")
+    .trim()
+    .match(/^\w+/)?.[0]
+    ?.toUpperCase();
+}
+
+/** 成功打勾、失败打叉 */
+function StatusMark({ ok }: { ok: boolean }) {
+  return (
+    <span
+      className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-white ${ok ? "bg-ac" : "bg-prod"}`}
+      aria-hidden
+    >
+      {ok ? "✓" : "✕"}
+    </span>
+  );
+}
+
+function ItemStatus({ run, t }: { run: ItemRun; t: T }) {
+  switch (run.kind) {
+    case "done":
+      return <StatusMark ok />;
+    case "error":
+      return <StatusMark ok={false} />;
+    case "running":
+      return (
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center" title={t("result.running")}>
+          <span className="h-2 w-2 animate-pulse rounded-full bg-ac" />
+        </span>
+      );
+    default:
+      return (
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+          <span className="h-2 w-2 rounded-full border border-mu" />
+        </span>
+      );
+  }
+}
+
+function itemMeta(run: ItemRun, t: T): string {
+  switch (run.kind) {
+    case "done":
+      return run.summary.returnsRows
+        ? t("result.rows", { n: run.summary.rows, ms: run.summary.elapsedMs })
+        : (run.summary.affected !== null ? t("batch.affected", { n: run.summary.affected }) + " · " : "") + t("result.ms", { ms: run.summary.elapsedMs });
+    case "error":
+      return run.error.kind === "db" ? `${run.error.code} ${run.error.message}` : t("result.failed", { ms: run.elapsedMs });
+    case "running":
+      return t("result.running");
+    case "cancelled":
+      return t("result.cancelled");
+    case "skipped":
+      return t("batch.skipped");
+    default:
+      return t("batch.pending");
+  }
+}
+
+/** 多条语句：顶部一排切换（概览 + 每条），概览里列出每条成功还是失败 */
+function BatchView({ tab, conn, batch, t }: { tab: Tab; conn: ConnState | undefined; batch: BatchState; t: T }) {
+  const { items, view } = batch;
+  const rerun = () => void actions.run(tab.id, tab.sql);
+  const shown = view !== null ? items[view] : null;
+  return (
+    <>
+      <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-bd px-2.5">
+        <button
+          type="button"
+          onClick={() => actions.viewBatch(tab.id, null)}
+          className={`h-6 shrink-0 rounded-md px-2.5 text-xs ${view === null ? "bg-sel font-semibold text-tx" : "text-mu hover:text-tx"}`}
+        >
+          {t("batch.overview")}
+        </button>
+        {items.map((it, i) => (
+          <button
+            key={i}
+            type="button"
+            onClick={() => actions.viewBatch(tab.id, i)}
+            className={`flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs ${view === i ? "bg-sel font-semibold text-tx" : "text-mu hover:text-tx"}`}
+          >
+            <ItemStatus run={it.run} t={t} />
+            {i + 1}
+          </button>
+        ))}
+      </div>
+      {shown ? (
+        <RunBody run={shown.run} sql={shown.sql} tab={tab} conn={conn} t={t} onRerun={rerun} />
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col overflow-auto py-1.5">
+          {items.map((it, i) => (
+            <button
+              key={i}
+              type="button"
+              onClick={() => actions.viewBatch(tab.id, i)}
+              className="flex min-h-8 items-center gap-2.5 px-3.5 py-1 text-left hover:bg-sel"
+            >
+              <span className="w-6 shrink-0 text-right font-mono text-xs text-mu">{i + 1}</span>
+              <ItemStatus run={it.run} t={t} />
+              <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{it.sql.replace(/\s+/g, " ")}</span>
+              <span className={`max-w-[45%] shrink-0 truncate text-xs ${it.run.kind === "error" ? "text-prod" : "text-mu"}`}>{itemMeta(it.run, t)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+export function ResultPanel({ tab, conn }: { tab: Tab; conn: ConnState | undefined }) {
+  const t = useT();
+  const batch = tab.batch;
+  const shown = batch && batch.view !== null ? batch.items[batch.view] : null;
+  // 表头和导出跟着当前看的那条走
+  const run: RunState = shown ? (shown.run.kind === "skipped" ? { kind: "idle" } : shown.run) : batch ? { kind: "idle" } : tab.run;
+  const sql = shown ? shown.sql : tab.sql;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-bg">
       <ResultHeader
         run={run}
+        batch={batch && !shown ? batch : undefined}
         conn={conn}
         t={t}
         onExport={
@@ -208,12 +329,18 @@ export function ResultPanel({ tab, conn }: { tab: Tab; conn: ConnState | undefin
                   connId: tab.connId,
                   label: t("tabs.queryTitle", { n: tab.seq }),
                   result: { resultId: run.summary.resultId, rows: run.summary.rows, range: selectedRows(tab.id, run.summary.resultId) },
-                  baseName: guessTable(tab.sql) ?? "query",
+                  baseName: guessTable(sql) ?? "query",
                 })
             : undefined
         }
       />
-      <div className="flex min-h-0 flex-1 flex-col">{body}</div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        {batch ? (
+          <BatchView tab={tab} conn={conn} batch={batch} t={t} />
+        ) : (
+          <RunBody run={tab.run} sql={tab.sql} tab={tab} conn={conn} t={t} onRerun={() => void actions.run(tab.id, tab.sql)} />
+        )}
+      </div>
     </div>
   );
 }

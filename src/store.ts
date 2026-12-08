@@ -4,6 +4,7 @@ import { isConnectionFailure } from "@/lib/errors";
 import { getGeneral } from "@/settings/general";
 import { t as tr } from "@/i18n";
 import { sqlWrites } from "@/lib/writes";
+import { splitSql } from "@/lib/splitSql";
 import { confirmWrite, needsWriteConfirm } from "@/features/confirm/confirm";
 import type { SettingsSection } from "@/features/settings/SettingsDialog";
 import type { ExportRequest } from "@/features/export/model";
@@ -43,6 +44,20 @@ export type RunState =
   | { kind: "done"; summary: QuerySummary }
   | { kind: "error"; error: AppError; sql: string; offset: number; elapsedMs: number }
   | { kind: "cancelled"; elapsedMs: number };
+
+/** 一次运行多条语句时每条的情况；skipped：前面的语句失败或被取消，这条没有执行 */
+export interface BatchItem {
+  sql: string;
+  /** 语句在编辑器文档里的起点，用于定位报错 */
+  offset: number;
+  run: RunState | { kind: "skipped" };
+}
+
+/** 多条语句的运行记录。view 为 null 时看概览，否则看第几条的结果 */
+export interface BatchState {
+  items: BatchItem[];
+  view: number | null;
+}
 
 /** 表标签的子页：数据，或结构的各部分 */
 export type TableSub = "data" | "columns" | "indexes" | "fks" | "ddl" | "stats";
@@ -98,6 +113,8 @@ export interface Tab {
   seq: number;
   sql: string;
   run: RunState;
+  /** 一次运行了多条语句时有值；运行中 run 是 running，结束后是 idle，各条的结果在这里 */
+  batch?: BatchState;
   cursor: { line: number; col: number };
 }
 
@@ -607,7 +624,7 @@ export const actions = {
 
   closeTab(id: string) {
     const tab = state.tabs.find((t) => t.id === id);
-    if (tab) releaseResult(tab.run);
+    if (tab) releaseTab(tab);
     set((s) => {
       const idx = s.tabs.findIndex((t) => t.id === id);
       const tabs = s.tabs.filter((t) => t.id !== id);
@@ -619,13 +636,24 @@ export const actions = {
   /** 后台查询标签页里已完成的结果（释放内存用；标签页回到未运行，SQL 还在） */
   backgroundResults(): string[] {
     return state.tabs
-      .filter((t) => t.id !== state.activeTabId && !t.table && !t.designer && t.run.kind === "done" && t.run.summary.resultId)
+      .filter(
+        (t) =>
+          t.id !== state.activeTabId &&
+          !t.table &&
+          !t.designer &&
+          ((t.run.kind === "done" && t.run.summary.resultId) || (t.run.kind === "idle" && t.batch?.items.some((i) => resultOf(i.run)))),
+      )
       .map((t) => t.id);
   },
   releaseBackgroundResults() {
     const ids = new Set(actions.backgroundResults());
-    for (const t of state.tabs) if (ids.has(t.id)) releaseResult(t.run);
-    set((s) => ({ tabs: s.tabs.map((t) => (ids.has(t.id) ? { ...t, run: { kind: "idle" } } : t)) }));
+    for (const t of state.tabs) if (ids.has(t.id)) releaseTab(t);
+    set((s) => ({ tabs: s.tabs.map((t) => (ids.has(t.id) ? { ...t, run: { kind: "idle" }, batch: undefined } : t)) }));
+  },
+
+  /** 多条语句的结果里切换：null 看概览 */
+  viewBatch(tabId: string, view: number | null) {
+    patchTab(tabId, (t) => (t.batch ? { batch: { ...t.batch, view } } : {}));
   },
 
   setSql(tabId: string, sql: string) {
@@ -643,6 +671,15 @@ export const actions = {
     // 生产 / 预发布环境：改数据或结构的语句先确认
     const conn = state.conns.find((c) => c.id === tab.connId);
     if (needsWriteConfirm(conn) && sqlWrites(sql) && !(await confirmWrite({ conn: conn!, action: tr("confirm.runSql"), detail: sql.trim() }))) return;
+    const parts = conn?.engine === "postgres" || conn?.engine === "mysql" ? splitSql(sql, conn.engine) : [];
+    if (parts.length > 1) {
+      await executeBatch(tabId, parts.map((p) => ({ sql: p.text, offset: offset + p.from })));
+      return;
+    }
+    if (tab.batch) {
+      releaseTab(tab);
+      patchTab(tabId, { batch: undefined });
+    }
     await execute(tabId, sql, offset, () => api.runQuery(tab.connId, null, sql, (ev) => onEvent(tabId, ev)));
   },
 
@@ -671,9 +708,62 @@ async function execute(tabId: string, sql: string, offset: number, fn: () => Pro
   const tab = state.tabs.find((t) => t.id === tabId);
   if (!tab) return;
   releaseResult(tab.run);
-  const startedAt = performance.now();
-  patchTab(tabId, { run: { kind: "running", startedAt, rows: 0 } });
+  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 } });
   cancelRequested.delete(tabId);
+  try {
+    const run = await attempt(tab, sql, offset, fn);
+    patchTab(tabId, (t) => ({ run: run.kind === "error" && t.table ? { ...run, sql: t.table.sql } : run }));
+  } finally {
+    cancelRequested.delete(tabId);
+  }
+}
+
+/** 逐条运行多条语句：在同一会话里按顺序执行（BEGIN … COMMIT 也能用），一条失败或被取消就停下，后面的不执行 */
+async function executeBatch(tabId: string, items: { sql: string; offset: number }[]) {
+  const tab = state.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  releaseTab(tab);
+  const list: BatchItem[] = items.map((i) => ({ ...i, run: { kind: "idle" } }));
+  const setItem = (i: number, run: BatchItem["run"]) =>
+    patchTab(tabId, (t) => (t.batch ? { batch: { ...t.batch, items: t.batch.items.map((x, j) => (j === i ? { ...x, run } : x)) } } : {}));
+  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 }, batch: { items: list, view: null } });
+  cancelRequested.delete(tabId);
+  try {
+    for (let i = 0; i < list.length; i++) {
+      // 标签关了就不再往下执行
+      const cur = state.tabs.find((t) => t.id === tabId);
+      if (!cur?.batch) return;
+      setItem(i, { kind: "running", startedAt: performance.now(), rows: 0 });
+      const run = await attempt(cur, list[i].sql, list[i].offset, () =>
+        api.runQuery(cur.connId, null, list[i].sql, (ev) =>
+          patchTab(tabId, (t) => {
+            const item = t.batch?.items[i];
+            if (!t.batch || item?.run.kind !== "running") return {};
+            const next: RunState = ev.type === "started" ? { ...item.run, resultId: ev.resultId, columns: ev.columns } : { ...item.run, rows: ev.rows };
+            return { batch: { ...t.batch, items: t.batch.items.map((x, j) => (j === i ? { ...x, run: next } : x)) } };
+          }),
+        ),
+      );
+      // 运行期间标签被关掉：结果没人看了，直接释放
+      if (!state.tabs.some((t) => t.id === tabId)) {
+        releaseResult(run);
+        return;
+      }
+      setItem(i, run);
+      if (run.kind !== "done") {
+        for (let j = i + 1; j < list.length; j++) setItem(j, { kind: "skipped" });
+        break;
+      }
+    }
+  } finally {
+    cancelRequested.delete(tabId);
+    patchTab(tabId, (t) => (t.run.kind === "running" ? { run: { kind: "idle" } } : {}));
+  }
+}
+
+/** 执行一条语句，返回结束后的状态；同时记历史、同步侧边栏的连接状态 */
+async function attempt(tab: Tab, sql: string, offset: number, fn: () => Promise<QuerySummary>): Promise<RunState> {
+  const startedAt = performance.now();
   const conn = state.conns.find((c) => c.id === tab.connId);
   if (conn && conn.status !== "on") patchConn(conn.id, { status: "connecting" });
   // 表标签的浏览 SQL 是自动生成的，不记历史
@@ -683,32 +773,42 @@ async function execute(tabId: string, sql: string, offset: number, fn: () => Pro
   try {
     const summary = await fn();
     patchConn(tab.connId, { status: "on", connected: true });
-    patchTab(tabId, { run: { kind: "done", summary } });
     record({
       status: "ok",
       elapsedMs: summary.elapsedMs,
       rows: summary.returnsRows ? summary.rows : undefined,
       affected: summary.affected ?? undefined,
     });
+    return { kind: "done", summary };
   } catch (e) {
     const error = toAppError(e);
     const elapsedMs = Math.round(performance.now() - startedAt);
-    // 被取消：PostgreSQL 57014，MySQL 1317（Query execution was interrupted）
-    if (error.kind === "db" && (error.code === "57014" || error.code === "1317") && cancelRequested.has(tabId)) {
-      patchTab(tabId, { run: { kind: "cancelled", elapsedMs } });
-      record({ status: "cancel", elapsedMs });
-    } else {
-      patchTab(tabId, (t) => ({ run: { kind: "error", error, sql: t.table ? t.table.sql : sql, offset, elapsedMs } }));
-      record({ status: "err", elapsedMs, error: historyErrorText(error) });
-    }
     // 连接级错误（不是 SQL 或输入错误）时把侧边栏状态标成失败
     if (isConnectionFailure(error)) {
       patchConn(tab.connId, { status: "error", connected: false, error });
     } else {
       patchConn(tab.connId, { status: "on", connected: true });
     }
-  } finally {
-    cancelRequested.delete(tabId);
+    // 被取消：PostgreSQL 57014，MySQL 1317（Query execution was interrupted）
+    if (error.kind === "db" && (error.code === "57014" || error.code === "1317") && cancelRequested.has(tab.id)) {
+      record({ status: "cancel", elapsedMs });
+      return { kind: "cancelled", elapsedMs };
+    }
+    record({ status: "err", elapsedMs, error: historyErrorText(error) });
+    return { kind: "error", error, sql, offset, elapsedMs };
+  }
+}
+
+function resultOf(run: BatchItem["run"]): string | undefined {
+  return run.kind === "done" ? run.summary.resultId : run.kind === "running" ? run.resultId : undefined;
+}
+
+/** 释放标签占用的所有结果集（单条的和多条里每一条的） */
+function releaseTab(tab: Tab) {
+  releaseResult(tab.run);
+  for (const item of tab.batch?.items ?? []) {
+    const id = resultOf(item.run);
+    if (id) void api.closeResult(id);
   }
 }
 

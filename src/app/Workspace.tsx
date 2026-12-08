@@ -175,11 +175,13 @@ function QueryPane({ tab }: { tab: Tab }) {
   };
 
   const errorRange = useMemo(() => {
-    const r = tab.run;
-    if (r.kind !== "error" || r.error.kind !== "db" || !r.error.position) return null;
+    // 多条语句时一直标出失败的那条
+    const b = tab.batch;
+    const r = b ? b.items.find((i) => i.run.kind === "error")?.run : tab.run;
+    if (r?.kind !== "error" || r.error.kind !== "db" || !r.error.position) return null;
     const loc = errorLocation(r.sql, r.error.position);
     return { from: loc.from + r.offset, to: loc.to + r.offset };
-  }, [tab.run]);
+  }, [tab.run, tab.batch]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
