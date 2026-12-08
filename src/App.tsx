@@ -2,16 +2,22 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { TitleBar } from "@/app/TitleBar";
 import { Sidebar } from "@/app/Sidebar";
-import { Workspace } from "@/app/Workspace";
+import { Workspace, closeTabFully } from "@/app/Workspace";
 import { StatusBar } from "@/app/StatusBar";
 import { NewConnectionDialog } from "@/features/connections/NewConnectionDialog";
 import { SettingsDialog } from "@/features/settings/SettingsDialog";
 import { ExportDialog } from "@/features/export/ExportDialog";
 import { ConfirmWriteDialog } from "@/features/confirm/ConfirmWriteDialog";
 import { checkForUpdate, startAutoCheck } from "@/features/update/update";
-import { actions } from "@/store";
+import { actions, getState } from "@/store";
 
 const MAC = navigator.userAgent.includes("Mac");
+
+/** ⌘W / Ctrl+W：关闭当前标签页；没有标签时什么也不做，不关窗口 */
+function closeActiveTab() {
+  const id = getState().activeTabId;
+  if (id) closeTabFully(id);
+}
 
 export default function App() {
   // macOS 菜单：「Mooring → Check for Updates… / Settings…」和「View → Query History」
@@ -19,6 +25,7 @@ export default function App() {
     const uns = [
       listen("open-settings", () => actions.openSettings()),
       listen("toggle-history", () => actions.toggleHistory()),
+      listen("close-tab", closeActiveTab),
       listen("check-update", () => {
         actions.openSettings("about");
         void checkForUpdate(true);
@@ -31,7 +38,7 @@ export default function App() {
 
   useEffect(() => {
     void actions.loadConnections();
-    // ⌘, 设置、⌘Y 历史。macOS 上菜单项先拦截快捷键，这里给 Windows / Linux 的 Ctrl 组合键用
+    // ⌘, 设置、⌘Y 历史、⌘W 关标签。macOS 上菜单项先拦截快捷键，这里给 Windows / Linux 的 Ctrl 组合键用
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       if (e.key === ",") {
@@ -40,6 +47,9 @@ export default function App() {
       } else if (e.key.toLowerCase() === "y" && !MAC) {
         e.preventDefault();
         actions.toggleHistory();
+      } else if (e.key.toLowerCase() === "w" && !MAC) {
+        e.preventDefault();
+        closeActiveTab();
       }
     };
     window.addEventListener("keydown", onKey);

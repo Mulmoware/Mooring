@@ -131,6 +131,13 @@ impl Session {
         Ok(r?)
     }
 
+    /// 探活；连接正被别的请求占用时说明它在工作，不用等
+    pub async fn ping(&self) -> AppResult<()> {
+        let Ok(mut c) = self.conn.try_lock() else { return Ok(()) };
+        let r = c.ping().await;
+        self.track(r)
+    }
+
     /// 另开一条连接执行 KILL QUERY，只停当前语句，不断开会话
     pub async fn cancel(&self) -> AppResult<()> {
         let mut c = Conn::new(self.opts.clone()).await?;

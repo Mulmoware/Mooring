@@ -124,13 +124,7 @@ function TabBar() {
             <button
               type="button"
               aria-label={t("tabs.close", { title })}
-              onClick={() => {
-                forgetEditorState(tab.id);
-                clearPending(tab.id);
-                forgetDesigner(tab.id);
-                forgetMongoTab(tab.id);
-                actions.closeTab(tab.id);
-              }}
+              onClick={() => closeTabFully(tab.id)}
               className="flex size-5 items-center justify-center rounded-md not-italic opacity-0 group-hover:opacity-100 hover:bg-sel"
             >
               ×
@@ -271,6 +265,15 @@ function Welcome() {
       )}
     </div>
   );
+}
+
+/** 关闭标签页并清掉它在各功能模块里的状态（标签上的 × 和 ⌘W 共用） */
+export function closeTabFully(id: string) {
+  forgetEditorState(id);
+  clearPending(id);
+  forgetDesigner(id);
+  forgetMongoTab(id);
+  actions.closeTab(id);
 }
 
 export function Workspace() {

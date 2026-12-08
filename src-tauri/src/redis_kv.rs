@@ -107,6 +107,10 @@ impl Session {
         self.track(r)
     }
 
+    pub async fn ping(&self) -> AppResult<()> {
+        self.query::<String>(&redis::cmd("PING")).await.map(drop)
+    }
+
     fn track<T>(&self, r: redis::RedisResult<T>) -> AppResult<T> {
         if let Err(e) = &r
             && (e.is_io_error() || e.is_connection_dropped())

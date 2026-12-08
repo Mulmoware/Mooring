@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,27 @@ impl Session {
         }
     }
 
+    /// 轻量探活：网络断过（VPN 断开重连、睡眠唤醒）后旧 TCP 连接可能已经失效，
+    /// 但本地还没察觉，直接用会一直卡住或报错
+    async fn ping(&self) -> AppResult<()> {
+        match self {
+            Session::Pg(s) => s.client.simple_query("SELECT 1").await.map(drop).map_err(Into::into),
+            Session::My(s) => s.ping().await,
+            Session::Redis(s) => s.ping().await,
+            // 驱动自己监控服务器、断线重连
+            Session::Mongo(_) => Ok(()),
+        }
+    }
+
+    fn connect_timeout(&self) -> u32 {
+        match self {
+            Session::Pg(s) => s.config.connect_timeout,
+            Session::My(s) => s.config.connect_timeout,
+            Session::Redis(s) => s.config.connect_timeout,
+            Session::Mongo(s) => s.config.connect_timeout,
+        }
+    }
+
     async fn cancel(&self) -> AppResult<()> {
         match self {
             Session::Pg(s) => s.cancel().await,
@@ -76,10 +97,21 @@ impl Session {
     }
 }
 
+pub struct SessionEntry {
+    session: Arc<Session>,
+    /// 上次取用的时间；闲置超过 IDLE_CHECK 再用时先探活
+    used: Instant,
+}
+
+/// 会话闲置这么久之后再用，先 ping 一下确认连接还在
+const IDLE_CHECK: Duration = Duration::from_secs(15);
+/// 探活最多等这么久（不超过连接超时）
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct AppState {
     pub configs: ConfigStore,
     /// 会话按 连接 / 数据库 / 用途 区分，见 session_key
-    pub sessions: Mutex<HashMap<String, Arc<Session>>>,
+    pub sessions: Mutex<HashMap<String, SessionEntry>>,
     /// 正在执行查询的会话；同一会话同时只跑一条，取消才不会误伤别的语句。
     pub running: Mutex<HashSet<String>>,
     pub results: ResultStore,
@@ -125,14 +157,31 @@ impl AppState {
     }
 
     fn live(&self, key: &str) -> Option<Arc<Session>> {
+        self.live_entry(key).map(|(s, _)| s)
+    }
+
+    /// 还没断开的会话和它的闲置时长；顺便把取用时间更新为现在
+    fn live_entry(&self, key: &str) -> Option<(Arc<Session>, Duration)> {
         let mut sessions = self.sessions.lock();
-        match sessions.get(key) {
-            Some(s) if !s.is_closed() => Some(s.clone()),
+        match sessions.get_mut(key) {
+            Some(e) if !e.session.is_closed() => {
+                let idle = e.used.elapsed();
+                e.used = Instant::now();
+                Some((e.session.clone(), idle))
+            }
             Some(_) => {
                 sessions.remove(key);
                 None
             }
             None => None,
+        }
+    }
+
+    /// 只移除仍是这一条的会话（期间可能已有别的请求重连换上了新的）
+    fn evict(&self, key: &str, s: &Arc<Session>) {
+        let mut sessions = self.sessions.lock();
+        if sessions.get(key).is_some_and(|e| Arc::ptr_eq(&e.session, s)) {
+            sessions.remove(key);
         }
     }
 
@@ -142,8 +191,8 @@ impl AppState {
         let sessions = self.sessions.lock();
         sessions
             .iter()
-            .find(|(k, s)| k.starts_with(&prefix) && !s.is_closed())
-            .map(|(_, s)| s.server_version().to_string())
+            .find(|(k, e)| k.starts_with(&prefix) && !e.session.is_closed())
+            .map(|(_, e)| e.session.server_version().to_string())
     }
 
     fn drop_sessions(&self, id: &str) {
@@ -163,15 +212,26 @@ impl AppState {
         let mut cfg = self.configs.get(id)?;
         let db = Self::resolve_db(&cfg, db);
         let key = session_key(id, &db, purpose);
-        if let Some(s) = self.live(&key) {
-            return Ok((s, key));
+        if let Some((s, idle)) = self.live_entry(&key) {
+            // 正在执行查询的会话不探活：MySQL 的 ping 要等查询结束，而且它正在用说明连接是好的
+            if idle < IDLE_CHECK || self.running.lock().contains(&key) {
+                return Ok((s, key));
+            }
+            let limit = PING_TIMEOUT.min(Duration::from_secs(u64::from(s.connect_timeout().max(1))));
+            if matches!(tokio::time::timeout(limit, s.ping()).await, Ok(Ok(()))) {
+                return Ok((s, key));
+            }
+            // 探活失败或超时：丢掉旧会话，下面重新连接
+            self.evict(&key, &s);
         }
         if !db.is_empty() {
             cfg.database = db;
         }
         let password = secret::get_password(id)?;
         let s = Arc::new(Session::connect(&cfg, password.as_deref()).await?);
-        self.sessions.lock().insert(key.clone(), s.clone());
+        self.sessions
+            .lock()
+            .insert(key.clone(), SessionEntry { session: s.clone(), used: Instant::now() });
         Ok((s, key))
     }
 }
