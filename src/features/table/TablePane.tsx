@@ -64,7 +64,7 @@ export function TablePane({ tab }: { tab: Tab }) {
       columns: <ColumnsView st={st} connId={tab.connId} db={tt.database} />,
       indexes: <IndexesView st={st} engine={conn?.engine ?? "postgres"} />,
       fks: <FksView st={st} connId={tab.connId} db={tt.database} />,
-      ddl: <DdlView st={st} connId={tab.connId} />,
+      ddl: <DdlView st={st} connId={tab.connId} database={tt.database} />,
       stats: <StatsView st={st} />,
     }[tt.sub];
     body = <div className="min-h-0 flex-1 overflow-auto">{view}</div>;
@@ -104,7 +104,7 @@ export function TablePane({ tab }: { tab: Tab }) {
           <button
             type="button"
             className={BTN}
-            onClick={() => actions.openSqlTab(tab.connId, `SELECT *\nFROM ${qualifiedName(tt.schema, tt.name, conn?.engine)}\nLIMIT 100;`)}
+            onClick={() => actions.openSqlTab(tab.connId, `SELECT *\nFROM ${qualifiedName(tt.schema, tt.name, conn?.engine)}\nLIMIT 100;`, tt.database)}
           >
             {t("table.genSelect")}
           </button>

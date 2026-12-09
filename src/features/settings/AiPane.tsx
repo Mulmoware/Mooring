@@ -218,6 +218,30 @@ export function AiPane() {
             <span className="text-xs text-mu">{t("ai.recordHistoryHint")}</span>
           </span>
         </label>
+        <label className="flex items-start gap-2.5">
+          <input
+            type="checkbox"
+            checked={o.onepassword}
+            onChange={() => void api.aiSetOnePassword(!o.onepassword).then(reload)}
+            className="mt-0.5 size-4 accent-[var(--ac)]"
+          />
+          <span className="flex flex-col gap-0.5">
+            <span>{t("ai.onepassword")}</span>
+            <span className="text-xs text-mu">{t("ai.onepasswordHint")}</span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2.5">
+          <input
+            type="checkbox"
+            checked={o.organize}
+            onChange={() => void api.aiSetOrganize(!o.organize).then(reload)}
+            className="mt-0.5 size-4 accent-[var(--ac)]"
+          />
+          <span className="flex flex-col gap-0.5">
+            <span>{t("ai.organize")}</span>
+            <span className="text-xs text-mu">{t("ai.organizeHint")}</span>
+          </span>
+        </label>
       </section>
 
       <ClientSetup o={o} />

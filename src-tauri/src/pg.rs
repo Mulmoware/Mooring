@@ -26,6 +26,8 @@ pub struct Session {
     tls: MakeTlsConnector,
     pub server_version: String,
     pub config: ConnectionConfig,
+    /// 这条会话现在的 search_path：外层 None 是不知道（执行过改它的语句），Some(None) 是连接默认值
+    search_path: parking_lot::Mutex<Option<Option<String>>>,
 }
 
 fn tls_connector(mode: SslMode) -> AppResult<MakeTlsConnector> {
@@ -104,14 +106,49 @@ pub async fn connect(cfg: &ConnectionConfig, password: Option<&str>) -> AppResul
         tls,
         server_version,
         config: cfg.clone(),
+        search_path: parking_lot::Mutex::new(Some(None)),
     })
 }
 
 impl Session {
+    /// 查询标签选了 schema：执行前把 search_path 设成它（None 为连接默认值）。会话由多个标签共用，每次都核对
+    pub async fn use_schema(&self, schema: Option<&str>) -> AppResult<()> {
+        let want = schema.map(str::to_string);
+        if self.search_path.lock().as_ref() == Some(&want) {
+            return Ok(());
+        }
+        let sql = match &want {
+            Some(s) => format!("SET search_path TO {}", crate::pg_meta::quote_ident(s)),
+            None => "RESET search_path".to_string(),
+        };
+        self.client.batch_execute(&sql).await?;
+        *self.search_path.lock() = Some(want);
+        Ok(())
+    }
+
+    /// 执行过的语句可能改了 search_path：下次执行前重新设
+    pub fn note_sql(&self, sql: &str) {
+        if may_change_search_path(sql) {
+            *self.search_path.lock() = None;
+        }
+    }
+
     pub async fn cancel(&self) -> AppResult<()> {
         self.cancel.cancel_query(self.tls.clone()).await?;
         Ok(())
     }
+}
+
+/// 语句可能让 search_path 变得和缓存不一样：直接改它，或结束事务（事务里 SET 的值在回滚时恢复，
+/// 包括 Mooring 自己切 schema 时发的 SET；出错的事务 COMMIT 也是回滚），或 DISCARD / RESET 全部。
+/// 宁可多设一次，不能让不带 schema 的写操作落到同名的别的表上
+pub(crate) fn may_change_search_path(sql: &str) -> bool {
+    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| {
+        // SET SCHEMA 'x' 是 SET search_path 的别名
+        ["search_path", "schema", "rollback", "abort", "commit", "end", "discard", "reset", "savepoint", "release"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k))
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -310,6 +347,17 @@ pub async fn stream_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spots_search_path_resets() {
+        assert!(may_change_search_path("ROLLBACK"));
+        assert!(may_change_search_path("rollback to savepoint a"));
+        assert!(may_change_search_path("COMMIT;"));
+        assert!(may_change_search_path("set search_path to x"));
+        assert!(may_change_search_path("END"));
+        assert!(may_change_search_path("SET SCHEMA 'billing'"));
+        assert!(!may_change_search_path("select * from appendix where spend > 0"));
+    }
     use crate::config::Env;
 
     fn cfg(max_rows: u32, read_only: bool) -> Option<(ConnectionConfig, String)> {

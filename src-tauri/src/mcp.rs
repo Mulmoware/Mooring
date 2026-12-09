@@ -210,6 +210,10 @@ Workflow: list_connections → list_databases / list_tables → describe_table (
 Prefer small LIMITs and only select the columns you need. For performance work: slow_queries finds the costly statements, \
 then describe_table (indexes) and query with EXPLAIN / EXPLAIN ANALYZE show why.
 
+Organizing: move_to_group and rename_group change the sidebar groups (the user can undo in Mooring). \
+To add connections from 1Password: onepassword_vaults lists vaults with database items; ask the user which vaults to import, \
+then import_onepassword opens Mooring's import dialog with those vaults marked. The user checks the vaults and confirms there.
+
 Sensitive data: secrets (passwords, keys, tokens) come back as `[hidden]`. Other sensitive values come back as stable tokens \
 prefixed by their kind, such as `phone_3f9a1c2b4d5e` or `email_8d02c41a9b7f` (the same value always gives the same token, \
 so you can still count, group and join on the masked output; the original cannot be recovered). \
@@ -288,6 +292,9 @@ fn error_text(e: &AppError) -> String {
             Reason::BadDocument => "Invalid filter, projection, sort or pipeline (expected JSON / MongoDB Extended JSON).".into(),
             Reason::WrongEngine => "This tool does not apply to this connection's database type.".into(),
             Reason::VaultUnlinkPending => "This connection's 1Password vault is being unlinked in Mooring.".into(),
+            Reason::GroupNotFound => "No group with that name. list_connections shows each connection's group.".into(),
+            Reason::GroupExists => "A group with that name already exists. Use move_to_group to move connections into it.".into(),
+            Reason::GroupNameRequired => "The group name is empty.".into(),
             other => format!("Not allowed: {other:?}"),
         },
         AppError::UnknownConnection(_) => "Unknown connection. Call list_connections to see the connections you can use.".into(),
@@ -415,8 +422,143 @@ fn tools() -> Value {
                 "reason": { "type": "string" }
             }, "required": ["connection", "fields"] },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+        },
+        {
+            "name": "onepassword_vaults",
+            "title": "List 1Password vaults with databases",
+            "description": "List the user's 1Password accounts and the vaults that hold Database items (item titles only, never passwords), and whether each vault is already linked to Mooring. 1Password may ask the user to unlock or approve.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "import_onepassword",
+            "title": "Import connections from 1Password",
+            "description": "Open Mooring's 1Password import dialog with these vaults. Nothing is imported until the user clicks Import in Mooring. First ask the user which vaults to import. The dialog marks the vaults you pass but checks none of them: the user checks the ones to import. Linked vaults stay in sync: new database items in them are added automatically. New connections are not accessible to AI until the user allows them.",
+            "inputSchema": { "type": "object", "properties": {
+                "vaults": { "type": "array", "items": { "type": "object", "properties": {
+                    "vault": { "type": "string", "description": "Vault id or name from onepassword_vaults" },
+                    "account": { "type": "string", "description": "Account id from onepassword_vaults; needed only if several accounts have a vault with this name" }
+                }, "required": ["vault"] } },
+                "group": { "type": "string", "description": "Group to put the imported connections in; default: the vault's name" }
+            }, "required": ["vaults"] },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        },
+        {
+            "name": "move_to_group",
+            "title": "Move connections to a group",
+            "description": "Move connections (from list_connections) into a sidebar group; the group is created if it does not exist. Mooring shows the change with an Undo button.",
+            "inputSchema": { "type": "object", "properties": {
+                "connections": { "type": "array", "items": { "type": "string" }, "description": "Connection ids or names" },
+                "group": { "type": "string" }
+            }, "required": ["connections", "group"] },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+        },
+        {
+            "name": "rename_group",
+            "title": "Rename a group",
+            "description": "Rename a sidebar group. Fails if a group with the new name already exists (use move_to_group to merge). Mooring shows the change with an Undo button.",
+            "inputSchema": { "type": "object", "properties": {
+                "from": { "type": "string" },
+                "to": { "type": "string" }
+            }, "required": ["from", "to"] },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
         }
     ])
+}
+
+/// 有数据库条目的 1Password 保险库（不含密码，只有条目标题）
+async fn op_vaults(state: &AppState) -> AppResult<Vec<Value>> {
+    let linked = state.configs.linked_vaults();
+    let mut out = Vec::new();
+    for a in crate::onepass::accounts().await? {
+        let items = crate::onepass::items(&a.id).await?;
+        let mut vaults: Vec<(String, String, Vec<String>)> = Vec::new();
+        for i in items {
+            match vaults.iter_mut().find(|v| v.0 == i.vault) {
+                Some(v) => v.2.push(i.title),
+                None => vaults.push((i.vault, i.vault_name, vec![i.title])),
+            }
+        }
+        for (id, name, titles) in vaults {
+            let is_linked = linked.iter().any(|l| l.account == a.id && l.vault == id);
+            out.push(json!({
+                "account": a.id, "vault": id, "vaultName": name, "linked": is_linked,
+                "databaseItems": titles.len(), "items": titles.into_iter().take(50).collect::<Vec<_>>(),
+            }));
+        }
+    }
+    Ok(out)
+}
+
+async fn import_onepassword(app: &AppHandle, state: &AppState, args: &Value) -> AppResult<Value> {
+    let all = op_vaults(state).await?;
+    let wanted = args.get("vaults").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut picked = Vec::new();
+    for w in &wanted {
+        let key = arg(w, "vault").ok_or_else(|| ai::invalid("each vault needs a `vault` (id or name)"))?;
+        let account = arg(w, "account");
+        let hits: Vec<&Value> = all
+            .iter()
+            .filter(|v| v["vault"] == key || v["vaultName"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(key)))
+            .filter(|v| account.is_none_or(|a| v["account"] == a))
+            .collect();
+        match hits.as_slice() {
+            [] => return Err(ai::invalid(format!("No vault `{key}` with database items. Call onepassword_vaults to see them."))),
+            [v] => picked.push(json!({ "account": v["account"], "vault": v["vault"] })),
+            _ => return Err(ai::invalid(format!("Several accounts have a vault named `{key}`: pass `account`."))),
+        }
+    }
+    let group = arg(args, "group").unwrap_or("").to_string();
+    let _ = app.emit("ai-op-import", json!({ "vaults": picked, "group": group }));
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    Ok(json!({
+        "status": "dialog_shown",
+        "message": "Mooring shows the import dialog with these vaults marked and nothing checked. The user checks the vaults to import and clicks Import; nothing is imported otherwise.",
+    }))
+}
+
+fn move_to_group(app: &AppHandle, state: &AppState, args: &Value) -> AppResult<Value> {
+    let group = need(args, "group")?.to_string();
+    let names: Vec<&str> = args.get("connections").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if names.is_empty() {
+        return Err(ai::invalid("missing argument: connections"));
+    }
+    // 只能动 AI 看得到的连接；先全部核对，再一起改
+    let cfgs = names.iter().map(|n| allowed(state, n).map(|(c, _)| c)).collect::<AppResult<Vec<_>>>()?;
+    let mut moves = Vec::new();
+    state.config_change(|| -> AppResult<()> {
+        for c in &cfgs {
+            if c.group == group {
+                continue;
+            }
+            state.configs.set_group(&c.id, &group)?;
+            moves.push(json!({ "id": c.id, "name": c.name, "from": c.group, "to": group }));
+        }
+        Ok(())
+    })?;
+    if !moves.is_empty() {
+        let _ = app.emit("ai-groups-changed", json!({ "kind": "move", "moves": moves }));
+    }
+    Ok(json!({ "moved": moves.len(), "group": group }))
+}
+
+fn rename_group(app: &AppHandle, state: &AppState, args: &Value) -> AppResult<Value> {
+    let from = need(args, "from")?.to_string();
+    let to = need(args, "to")?.to_string();
+    // 只能改组里全是 AI 能访问的连接的分组；关联保险库的目标分组不让 AI 改
+    let hidden = state.configs.list().iter().any(|c| c.group == from && !state.ai.policy(&c.id).access);
+    if hidden {
+        return Err(ai::invalid("This group has connections you can't access. Ask the user to rename it in Mooring."));
+    }
+    if state.configs.linked_vaults().iter().any(|v| v.group == from) {
+        return Err(ai::invalid("This group receives connections from a linked 1Password vault. Ask the user to rename it in Mooring."));
+    }
+    state.config_change(|| state.configs.rename_group(&from, &to))?;
+    let _ = app.emit("ai-groups-changed", json!({ "kind": "rename", "from": from, "to": to }));
+    Ok(json!({ "renamed": true, "from": from, "to": to }))
 }
 
 // ---------------- 工具 ----------------
@@ -557,6 +699,16 @@ async fn call(app: &AppHandle, state: &AppState, client: &str, name: &str, args:
             let (cfg, _) = allowed(state, need(&args, "connection")?)?;
             mark_sensitive(state, &cfg, &args).await
         }
+        "onepassword_vaults" | "import_onepassword" if !state.ai.onepassword() => Err(ai::invalid(
+            "1Password access is off for AI. Ask the user to turn on “Let AI import connections from 1Password” in Mooring → Settings → AI.",
+        )),
+        "move_to_group" | "rename_group" if !state.ai.organize() => Err(ai::invalid(
+            "Organizing groups is off for AI. Ask the user to turn on “Let AI organize groups” in Mooring → Settings → AI.",
+        )),
+        "onepassword_vaults" => Ok(json!({ "vaults": op_vaults(state).await? })),
+        "import_onepassword" => import_onepassword(app, state, &args).await,
+        "move_to_group" => move_to_group(app, state, &args),
+        "rename_group" => rename_group(app, state, &args),
         other => Err(ai::invalid(format!("unknown tool: {other}"))),
     }
 }
@@ -1481,6 +1633,8 @@ pub struct AiOverview {
     /// needsApp（其他类 Unix：要先开着 Mooring）、unsupported（Windows：还没实现）
     platform: &'static str,
     record_history: bool,
+    onepassword: bool,
+    organize: bool,
     /// AI 客户端要启动的程序
     command: String,
     /// 这个路径靠不住时的原因：translocated（macOS 把没移进「应用程序」的 App 放在临时位置运行）、
@@ -1541,6 +1695,8 @@ pub fn ai_overview(state: State<'_, AppState>) -> AiOverview {
         enabled: state.ai.enabled(),
         platform,
         record_history: state.ai.record_history(),
+        onepassword: state.ai.onepassword(),
+        organize: state.ai.organize(),
         command,
         command_warning,
         args: vec!["--mcp".into()],
@@ -1551,6 +1707,16 @@ pub fn ai_overview(state: State<'_, AppState>) -> AiOverview {
 #[tauri::command]
 pub fn ai_set_enabled(state: State<'_, AppState>, enabled: bool) -> AppResult<()> {
     state.ai.set_enabled(enabled)
+}
+
+#[tauri::command]
+pub fn ai_set_onepassword(state: State<'_, AppState>, on: bool) -> AppResult<()> {
+    state.ai.set_onepassword(on)
+}
+
+#[tauri::command]
+pub fn ai_set_organize(state: State<'_, AppState>, on: bool) -> AppResult<()> {
+    state.ai.set_organize(on)
 }
 
 #[tauri::command]

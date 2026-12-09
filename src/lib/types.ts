@@ -163,6 +163,8 @@ export type Reason =
   | "queryRunning"
   | "groupNameRequired"
   | "groupNotEmpty"
+  | "groupNotFound"
+  | "groupExists"
   | "readOnly"
   | "wrongEngine"
   | "noRowKey"
@@ -688,6 +690,10 @@ export interface AiOverview {
   platform: "supported" | "needsApp" | "unsupported";
   /** AI 的查询记进查询历史（和通用设置里的历史开关分开） */
   recordHistory: boolean;
+  /** 允许 AI 列出 1Password 保险库、发起导入 */
+  onepassword: boolean;
+  /** 允许 AI 整理分组 */
+  organize: boolean;
   /** AI 客户端要启动的程序和参数 */
   command: string;
   /** 路径靠不住：translocated（macOS 临时位置）、volume（dmg 或外接磁盘） */

@@ -109,6 +109,12 @@ export interface Tab {
   /** MongoDB 连接的标签 */
   mongo?: MongoTab;
   connId: string;
+  /** 查询标签在哪个库里执行；没有或 null 时用连接配置里的默认库 */
+  database?: string | null;
+  /** PostgreSQL 查询标签的 schema（search_path）；null 为连接默认值 */
+  schema?: string | null;
+  /** 当前结果是在哪里执行出来的：换了连接或库之后结果区据此注明来源 */
+  ranOn?: { connId: string; database: string | null; schema: string | null };
   /** 标签序号，标题由界面按当前语言生成（“查询 3” / “Query 3”） */
   seq: number;
   sql: string;
@@ -292,6 +298,23 @@ export const actions = {
     await Promise.all([actions.loadOpVaults(), actions.loadConnections()]);
   },
 
+  /** 一次关联几个保险库（AI 发起、用户在导入框里确认），同步结果合在一起显示 */
+  async linkOpVaults(list: LinkedVault[]) {
+    set({ opSync: { running: list.map(vaultKey), results: null, error: null, added: [] } });
+    const results: VaultSync[] = [];
+    let error: AppError | null = null;
+    for (const v of list) {
+      try {
+        results.push(await api.opLinkVault(v));
+      } catch (e) {
+        error = toAppError(e);
+        break;
+      }
+    }
+    set({ opSync: { running: [], results: results.length ? results : null, error, added: results.flatMap((r) => r.added.map((a) => a.id)) } });
+    await Promise.all([actions.loadOpVaults(), actions.loadConnections()]);
+  },
+
   async unlinkOpVault(account: string, vault: string, mode: UnlinkMode) {
     try {
       await api.opUnlinkVault(account, vault, mode);
@@ -404,14 +427,14 @@ export const actions = {
   },
 
   /** 点击侧边栏连接：已有该连接的标签就切过去，否则新开一个查询标签 */
-  openQueryTab(connId: string, forceNew = false) {
+  openQueryTab(connId: string, forceNew = false, database: string | null = null, schema: string | null = null) {
     const existing = !forceNew && state.tabs.find((t) => t.connId === connId && !t.table && !t.designer);
     const conn = state.conns.find((c) => c.id === connId);
     if (existing) {
       set((s) => ({ activeTabId: existing.id, history: { ...s.history, open: false } }));
     } else {
       const id = `tab-${++tabSeq}`;
-      const tab: Tab = { id, connId, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 } };
+      const tab: Tab = { id, connId, database, schema, seq: tabSeq, sql: "", run: { kind: "idle" }, cursor: { line: 1, col: 1 } };
       // MongoDB 没有 SQL 编辑器：先显示默认库的集合列表
       if (conn?.engine === "mongo") tab.mongo = { database: conn.database.trim(), collection: null, sub: "docs" };
       set((s) => ({ tabs: [...s.tabs, tab], activeTabId: id, history: { ...s.history, open: false } }));
@@ -585,6 +608,7 @@ export const actions = {
         database,
         { schema, table: name, filters, sortColumn: tt.sortColumn, sortDesc: tt.sortDesc, limit: tt.pageSize, offset: tt.page * tt.pageSize },
         (ev) => onEvent(tabId, ev),
+        tabId,
       ).then((r) => {
         patchTable(tabId, { sql: r.sql });
         return r.summary;
@@ -609,10 +633,18 @@ export const actions = {
   },
 
   /** 用给定 SQL 开一个新查询标签 */
-  openSqlTab(connId: string, sql: string) {
-    actions.openQueryTab(connId, true);
+  /** 新开查询标签并填入 SQL；database 是要在哪个库里执行（null 为连接的默认库） */
+  openSqlTab(connId: string, sql: string, database: string | null = null, schema: string | null = null) {
+    actions.openQueryTab(connId, true, database, schema);
     const id = state.activeTabId;
     if (id) patchTab(id, { sql });
+  },
+
+  /** 查询标签换个执行位置（连接、库、schema）。只换位置，不执行 */
+  setTabTarget(tabId: string, connId: string, database: string | null, schema: string | null) {
+    patchTab(tabId, { connId, database, schema });
+    const conn = state.conns.find((c) => c.id === connId);
+    if (conn && (conn.status === "off" || conn.status === "error")) void actions.connect(connId);
   },
 
   selectTab(id: string) {
@@ -695,14 +727,16 @@ export const actions = {
       patchTab(tabId, { batch: undefined });
     }
     patchTab(tabId, { runAt: offset + (sql.length - sql.trimStart().length), runSeq: ++runSeq });
-    await execute(tabId, sql, offset, () => api.runQuery(tab.connId, null, sql, (ev) => onEvent(tabId, ev), tabId));
+    await execute(tabId, sql, offset, () => api.runQuery(tab.connId, tab.database ?? null, tab.schema ?? null, sql, (ev) => onEvent(tabId, ev), tabId));
   },
 
   async cancel(tabId: string) {
     const tab = state.tabs.find((t) => t.id === tabId);
     if (!tab || tab.run.kind !== "running") return;
     cancelRequested.add(tabId);
-    await api.cancelQuery(tab.connId, tab.table?.database ?? null);
+    // 取消发给开始执行时的连接和库（运行中切换了目标也不影响），后端再核对是不是这个标签的查询
+    const on = runTarget.get(tabId) ?? { connId: tab.connId, database: tab.table?.database ?? tab.database ?? null };
+    await api.cancelQuery(on.connId, on.database, tabId);
   },
 };
 
@@ -718,18 +752,24 @@ function onEvent(tabId: string, ev: QueryEvent) {
   });
 }
 
+/** 标签正在执行的查询在哪个连接和库上：取消要发到那里，而不是标签现在选的目标 */
+const runTarget = new Map<string, { connId: string; database: string | null }>();
+const targetOf = (t: Tab) => ({ connId: t.connId, database: t.table?.database ?? t.database ?? null });
+
 /** 查询标签和表标签共用的执行流程：状态切换、取消识别、连接状态同步 */
 async function execute(tabId: string, sql: string, offset: number, fn: () => Promise<QuerySummary>) {
   const tab = state.tabs.find((t) => t.id === tabId);
   if (!tab) return;
   releaseResult(tab.run);
-  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 } });
+  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 }, ranOn: ranOn(tab) });
   cancelRequested.delete(tabId);
+  runTarget.set(tabId, targetOf(tab));
   try {
     const run = await attempt(tab, sql, offset, fn);
     patchTab(tabId, (t) => ({ run: run.kind === "error" && t.table ? { ...run, sql: t.table.sql } : run }));
   } finally {
     cancelRequested.delete(tabId);
+    runTarget.delete(tabId);
   }
 }
 
@@ -744,9 +784,16 @@ async function executeBatch(tabId: string, items: { sql: string; offset: number 
   const list: BatchItem[] = items.map((i) => ({ ...i, run: { kind: "idle" } }));
   const setItem = (i: number, run: BatchItem["run"]) =>
     patchTab(tabId, (t) => (t.batch ? { batch: { ...t.batch, items: t.batch.items.map((x, j) => (j === i ? { ...x, run } : x)) } } : {}));
-  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 }, batch: { items: list, view: null }, runSeq: ++runSeq });
+  patchTab(tabId, {
+    run: { kind: "running", startedAt: performance.now(), rows: 0 },
+    batch: { items: list, view: null },
+    runSeq: ++runSeq,
+    ranOn: ranOn(tab),
+  });
   cancelRequested.delete(tabId);
+  runTarget.set(tabId, targetOf(tab));
   // 整批占住会话（标签 id 作占用者）：两条语句之间别的标签的查询插不进来，不然会混进这批的 BEGIN … COMMIT
+  const moved: string[] = [];
   try {
     for (let i = 0; i < list.length; i++) {
       // 标签关了就不再往下执行
@@ -759,9 +806,11 @@ async function executeBatch(tabId: string, items: { sql: string; offset: number 
       }
       setItem(i, { kind: "running", startedAt: performance.now(), rows: 0 });
       const run = await attempt(cur, list[i].sql, list[i].offset, () =>
+        // 整批在开始时的位置执行；中途的 USE / SET search_path 在同一会话里生效，批次结束后标签再跟着变
         api.runQuery(
-          cur.connId,
-          null,
+          tab.connId,
+          tab.database ?? null,
+          tab.schema ?? null,
           list[i].sql,
           (ev) =>
             patchTab(tabId, (t) => {
@@ -773,7 +822,9 @@ async function executeBatch(tabId: string, items: { sql: string; offset: number 
           tabId,
           { first: i === 0, more: i < list.length - 1 },
         ),
+        false,
       );
+      if (run.kind === "done") moved.push(list[i].sql);
       // 运行期间标签被关掉：结果没人看了，直接释放
       if (!state.tabs.some((t) => t.id === tabId)) {
         releaseResult(run);
@@ -787,13 +838,45 @@ async function executeBatch(tabId: string, items: { sql: string; offset: number 
     }
   } finally {
     void api.endBatch(tabId).catch(() => {});
+    for (const sql of moved) followContext(tabId, sql);
     cancelRequested.delete(tabId);
+    runTarget.delete(tabId);
     patchTab(tabId, (t) => (t.run.kind === "running" ? { run: { kind: "idle" } } : {}));
   }
 }
 
 /** 执行一条语句，返回结束后的状态；同时记历史、同步侧边栏的连接状态 */
-async function attempt(tab: Tab, sql: string, offset: number, fn: () => Promise<QuerySummary>): Promise<RunState> {
+const ranOn = (t: Tab) => ({ connId: t.connId, database: t.database ?? null, schema: t.schema ?? null });
+
+/** 执行成功的 USE xxx / SET search_path：标签的执行位置跟着变，界面显示的库和实际执行的库保持一致 */
+function followContext(tabId: string, sql: string) {
+  const next = contextChange(sql, engineOf(state.tabs.find((t) => t.id === tabId)?.connId ?? ""));
+  if (next) patchTab(tabId, (t) => ({ ...next, ranOn: t.ranOn ? { ...t.ranOn, ...next } : t.ranOn }));
+}
+
+/** 从语句里认出换库 / 换 schema：MySQL 的 USE；PostgreSQL 的 SET search_path / RESET search_path */
+export function contextChange(sql: string, engine: string): { database: string } | { schema: string | null } | null {
+  const s = sql
+    .replace(/^(\s|--[^\n]*\n?|\/\*[\s\S]*?\*\/)*/, "")
+    .replace(/;\s*$/, "")
+    .trim();
+  const unq = (x: string) => x.replace(/^[`"]|[`"]$/g, "").replace(/""/g, '"');
+  if (engine === "mysql") {
+    const m = /^use\s+(`[^`]+`|\S+)$/i.exec(s);
+    return m ? { database: unq(m[1]) } : null;
+  }
+  if (engine === "postgres") {
+    if (/^(reset\s+search_path|set\s+(session\s+)?search_path\s*(to|=)\s*default)$/i.test(s)) return { schema: null };
+    const m = /^set\s+(?:session\s+)?search_path\s*(?:to|=)\s*("(?:[^"]|"")+"|'[^']+'|[^\s,]+)/i.exec(s);
+    if (m) {
+      const first = m[1].startsWith("'") ? m[1].slice(1, -1).split(",")[0].trim() : m[1];
+      return { schema: unq(first) === "$user" ? null : unq(first) };
+    }
+  }
+  return null;
+}
+
+async function attempt(tab: Tab, sql: string, offset: number, fn: () => Promise<QuerySummary>, follow = true): Promise<RunState> {
   const startedAt = performance.now();
   const conn = state.conns.find((c) => c.id === tab.connId);
   if (conn && conn.status !== "on") patchConn(conn.id, { status: "connecting" });
@@ -804,6 +887,7 @@ async function attempt(tab: Tab, sql: string, offset: number, fn: () => Promise<
   try {
     const summary = await fn();
     patchConn(tab.connId, { status: "on", connected: true });
+    if (follow && !tab.table) followContext(tab.id, sql);
     record({
       status: "ok",
       elapsedMs: summary.elapsedMs,

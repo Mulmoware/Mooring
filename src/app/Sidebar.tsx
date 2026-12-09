@@ -102,7 +102,13 @@ function FolderIcon({ color = "var(--mu)" }: { color?: string }) {
 }
 
 /** 状态点：已连接绿、连接中黄色闪烁、未连接空心、失败红 */
-function StatusDot({ c, t }: { c: ConnState; t: T }) {
+/** 在对象树的库 / schema / 表上新建查询：直接定位到那个库（MySQL 的库在 schema 层） */
+function newQueryIn(m: TableMenuTarget) {
+  if (engineOf(m.connId) === "mysql") actions.openQueryTab(m.connId, true, m.schema, null);
+  else actions.openQueryTab(m.connId, true, m.db, m.schema);
+}
+
+export function StatusDot({ c, t }: { c: ConnState; t: T }) {
   const style =
     c.status === "on"
       ? { background: "var(--ok)", border: "2px solid var(--ok)" }
@@ -132,7 +138,7 @@ function meta(c: ConnState, t: T) {
 }
 
 /** 生产 / 预发布 / 测试 环境在名字后面加个小标签；本地和开发不加 */
-function EnvChip({ env, t }: { env: Env; t: T }) {
+export function EnvChip({ env, t }: { env: Env; t: T }) {
   if (env !== "prod" && env !== "pre" && env !== "test") return null;
   const style =
     env === "prod"
@@ -569,7 +575,7 @@ export function Sidebar() {
               <MenuItem
                 label={t("tree.menu.select")}
                 onClick={() => (
-                  actions.openSqlTab(menu.connId, `SELECT *\nFROM ${qualifiedName(menu.schema, menu.table, engineOf(menu.connId))}\nLIMIT 100;`),
+                  actions.openSqlTab(menu.connId, `SELECT *\nFROM ${qualifiedName(menu.schema, menu.table, engineOf(menu.connId))}\nLIMIT 100;`, menu.db),
                   setMenu(null)
                 )}
               />
@@ -599,6 +605,7 @@ export function Sidebar() {
                 label={t("tree.menu.newTable")}
                 onClick={() => (actions.openDesigner(menu.connId, menu.db, menu.schema, null), setMenu(null))}
               />
+              <MenuItem label={t("nav.menu.newQuery")} onClick={() => (newQueryIn(menu), setMenu(null))} />
               <div className="my-1 h-px bg-line" />
               <MenuItem
                 label={t("tree.menu.copyName")}
@@ -606,10 +613,13 @@ export function Sidebar() {
               />
             </>
           ) : menu.kind === "schema" ? (
-            <MenuItem
-              label={t("tree.menu.newTable")}
-              onClick={() => (actions.openDesigner(menu.connId, menu.db, menu.schema, null), setMenu(null))}
-            />
+            <>
+              <MenuItem label={t("nav.menu.newQuery")} onClick={() => (newQueryIn(menu), setMenu(null))} />
+              <MenuItem
+                label={t("tree.menu.newTable")}
+                onClick={() => (actions.openDesigner(menu.connId, menu.db, menu.schema, null), setMenu(null))}
+              />
+            </>
           ) : menu.kind === "group" ? (
             <>
               <MenuItem

@@ -1,6 +1,7 @@
 // 截图用：在浏览器里跑 Mooring 的界面，后端调用全部由 mockIPC 用演示数据回答，然后按 ?scene= 摆好画面。
 // 参数：scene = main | onepassword | ai；lang = zh-Hans | zh-Hant | en；theme = light | dark
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
 import type { QueryEvent } from "@/lib/types";
 import * as D from "./demo-data";
 
@@ -31,9 +32,15 @@ mockIPC(
         return { serverVersion: SERVER[c?.engine ?? "postgres"] };
       }
       case "list_databases":
-        return { current: "shop", databases: ["shop"] };
+        return { current: "shop", databases: ["shop", "shop_archive", "analytics"] };
       case "list_schemas":
-        return [{ name: "public", tables: D.TABLES.length }];
+        return [
+          { name: "public", tables: D.TABLES.length },
+          { name: "billing", tables: 4 },
+          { name: "audit", tables: 2 },
+        ];
+      case "completion_schema":
+        return D.TABLES.map((t) => ({ schema: "public", name: t.name, columns: ["id", "created_at", "status", "amount", "customer_id"] }));
       case "list_tables":
         return args.schema === "public" ? D.TABLES : [];
       case "run_query": {
@@ -146,6 +153,51 @@ if (scene === "main") {
   actions.expand(metaKey("c-shop"));
   await sleep(300);
   await actions.run("tab-1", lang === "en" ? D.QUERY_EN : D.QUERY);
+} else if (scene === "pickrows" || scene === "pickcol") {
+  // 表数据：点行号选中多行 / 点列名选中整列，底部浮出操作栏
+  actions.expand(metaKey("c-shop-stg"));
+  await sleep(300);
+  actions.openTableTab("c-shop-stg", "shop", "public", "customers", "data");
+  const grid = await until(() => document.querySelector<HTMLElement>("[role=grid]"));
+  await sleep(500);
+  const r = grid.getBoundingClientRect();
+  const y = (row: number) => r.top + 33 + row * 30 + 15;
+  const click = (x: number, yy: number, mod: MouseEventInit = {}) =>
+    grid.dispatchEvent(new MouseEvent("mousedown", { clientX: x, clientY: yy, button: 0, bubbles: true, ...mod }));
+  const drag = (x0: number, y0: number, x1: number, y1: number) => {
+    click(x0, y0);
+    window.dispatchEvent(new MouseEvent("mousemove", { clientX: (x0 + x1) / 2, clientY: (y0 + y1) / 2 }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientX: x1, clientY: y1 }));
+    window.dispatchEvent(new MouseEvent("mouseup", { clientX: x1, clientY: y1 }));
+  };
+  if (scene === "pickrows") {
+    // 拖动行号选 4 行
+    drag(r.left + 20, y(1), r.left + 20, y(4));
+    grid.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + 20, clientY: y(6), bubbles: true }));
+  } else {
+    // 从 city 列名拖到 revenue
+    drag(r.left + 44 + 108 + 123 + 40, r.top + 15, r.left + 44 + 108 + 123 + 123 + 138 + 40, r.top + 15);
+  }
+} else if (scene === "aiimport") {
+  // AI 经 MCP 发起的 1Password 导入：用户在对话里选过的保险库预先打勾；再弹一个分组修改提示
+  const first = D.OP_ITEMS.find((i) => i.vault === "v-stg")!;
+  await sleep(500);
+  await emit("ai-op-import", { vaults: [{ account: D.OP_ACCOUNTS[0].id, vault: first.vault }], group: "" });
+  await emit("ai-groups-changed", { kind: "move", moves: [{ id: "c-cache", name: "sessions", from: "Shop", to: "Cache" }, { id: "c-events", name: "events", from: "Analytics", to: "Cache" }] });
+} else if (scene === "ctx") {
+  // 查询标签的连接 / 库选择器（展开）和补全
+  actions.openSqlTab("c-shop", "SELECT *\nFROM ord", "shop", null);
+  await sleep(400);
+  if (params.get("complete")) {
+    const ed = await until(() => document.querySelector<HTMLElement>(".cm-content"));
+    ed.focus();
+    document.execCommand("selectAll");
+    document.execCommand("insertText", false, "SELECT *\nFROM ord");
+    await sleep(300);
+    ed.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", ctrlKey: true, bubbles: true }));
+  } else {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "K", metaKey: true, shiftKey: true }));
+  }
 } else if (scene === "find") {
   // 表数据浏览里的查找栏（⌘F）
   actions.expand(metaKey("c-shop"));
@@ -163,6 +215,32 @@ if (scene === "main") {
     await sleep(100);
   }
   if (params.get("only")) (await until(() => byText("[role=search] button", lang === "en" ? "Matching rows" : "只看匹配行"))).click();
+} else if (scene === "multi") {
+  // 表数据编辑：拖动选中多格，输入一个值填进去
+  actions.expand(metaKey("c-shop-stg"));
+  await sleep(300);
+  actions.openTableTab("c-shop-stg", "shop", "public", "customers", "data");
+  const grid = await until(() => document.querySelector<HTMLElement>("[role=grid]"));
+  await sleep(500);
+  const r = grid.getBoundingClientRect();
+  // city 列（第 3 列）第 2 行拖到第 6 行；列宽按画面估
+  const at = (row: number) => ({ clientX: r.left + 44 + 90 + 150 + 40, clientY: r.top + 33 + row * 30 + 15, bubbles: true });
+  grid.dispatchEvent(new MouseEvent("mousedown", { ...at(1), button: 0 }));
+  window.dispatchEvent(new MouseEvent("mousemove", at(3)));
+  window.dispatchEvent(new MouseEvent("mousemove", at(5)));
+  window.dispatchEvent(new MouseEvent("mouseup", at(5)));
+  await sleep(200);
+  grid.focus();
+  grid.dispatchEvent(new KeyboardEvent("keydown", { key: "L", bubbles: true }));
+  await sleep(200);
+  const input = await until(() => document.querySelector<HTMLInputElement>("input[aria-label=city]"));
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  setValue.call(input, "London");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  if (params.get("commit")) {
+    await sleep(100);
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  }
 } else if (scene === "onepassword") {
   actions.openDialog();
   (await until(() => byText("button", "1Password"))).click();

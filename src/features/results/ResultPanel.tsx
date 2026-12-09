@@ -3,7 +3,7 @@ import { CanvasGrid } from "@/grid/CanvasGrid";
 import { useT, type T } from "@/i18n";
 import { errorText } from "@/lib/errors";
 import type { AppError } from "@/lib/types";
-import { actions, type BatchItem, type BatchState, type ConnState, type RunState, type Tab } from "@/store";
+import { actions, useStore, type BatchItem, type BatchState, type ConnState, type RunState, type Tab } from "@/store";
 import { guessTable, selectedRows, setSelectedRows } from "@/features/export/model";
 
 /** PostgreSQL 的 position 按字符（码点）计数，转成 JS 字符串的 UTF-16 下标 */
@@ -35,7 +35,38 @@ export function LockIcon() {
   );
 }
 
-function ResultHeader({ run, batch, conn, t, onExport }: { run: RunState; batch?: BatchState; conn: ConnState | undefined; t: T; onExport?: () => void }) {
+/** 结果来自哪个连接、哪个库；和标签现在选的位置不一样时醒目地标出来，免得把预发布的结果当成生产的 */
+function RanOn({ tab, t }: { tab: Tab; t: T }) {
+  const r = tab.ranOn;
+  const name = useStore((s) => s.conns.find((c) => c.id === r?.connId)?.name);
+  if (!r || tab.table || !name) return null;
+  const where = [r.database, r.schema].filter(Boolean).join(".");
+  const label = where ? `${name} · ${where}` : name;
+  const moved = r.connId !== tab.connId || (r.database ?? null) !== (tab.database ?? null) || (r.schema ?? null) !== (tab.schema ?? null);
+  return moved ? (
+    <span title={t("result.fromOtherTip")} className="truncate rounded-[5px] bg-warn-soft px-2 py-0.5 text-[11px] text-warn-text">
+      {t("result.fromOther", { where: label })}
+    </span>
+  ) : (
+    <span className="truncate font-mono text-[11.5px] text-mu">{label}</span>
+  );
+}
+
+function ResultHeader({
+  run,
+  batch,
+  conn,
+  t,
+  onExport,
+  tab,
+}: {
+  run: RunState;
+  batch?: BatchState;
+  conn: ConnState | undefined;
+  t: T;
+  onExport?: () => void;
+  tab: Tab;
+}) {
   let metaText = "";
   if (batch) {
     const count = (k: string) => batch.items.filter((i) => i.run.kind === k).length;
@@ -56,6 +87,7 @@ function ResultHeader({ run, batch, conn, t, onExport }: { run: RunState; batch?
       {run.kind === "done" && <StatusMark ok />}
       {run.kind === "error" && <StatusMark ok={false} />}
       {metaText && <span className={run.kind === "error" ? "text-prod" : "text-mu"}>{metaText}</span>}
+      {(run.kind !== "idle" || batch) && <RanOn tab={tab} t={t} />}
       {run.kind === "done" && run.summary.truncated && (
         <span className="rounded-[5px] bg-warn-soft px-2 py-0.5 text-[11px] text-warn-text">
           {t("result.truncated", { n: run.summary.rows })}
@@ -318,6 +350,7 @@ export function ResultPanel({ tab, conn }: { tab: Tab; conn: ConnState | undefin
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-bg">
       <ResultHeader
+        tab={tab}
         run={run}
         batch={batch && !shown ? batch : undefined}
         conn={conn}

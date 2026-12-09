@@ -85,6 +85,7 @@ export const api = {
   addGroup: (name: string) => invoke<string[]>("add_group", { name }),
   removeGroup: (name: string) => invoke<string[]>("remove_group", { name }),
   moveConnection: (id: string, group: string) => invoke<string[]>("move_connection", { id, group }),
+  renameGroup: (from: string, to: string) => invoke<string[]>("rename_group", { from, to }),
   testConnection: (input: ConnectionInput) =>
     invoke<{ elapsedMs: number; serverVersion: string; topology?: MongoTopology }>("test_connection", { input }),
   saveConnection: (input: ConnectionInput) => invoke<ConnectionConfig>("save_connection", { input }),
@@ -110,25 +111,30 @@ export const api = {
   runQuery: (
     connId: string,
     database: Db,
+    /** PostgreSQL 的 search_path；null 为连接默认值 */
+    schema: string | null,
     sql: string,
     onEvent: (e: QueryEvent) => void,
     owner: string | null = null,
     step: { first: boolean; more: boolean } | null = null,
-  ) => invoke<QuerySummary>("run_query", { connId, database, sql, onEvent: channel(onEvent), owner, step }),
+  ) => invoke<QuerySummary>("run_query", { connId, database, schema, sql, onEvent: channel(onEvent), owner, step }),
   endBatch: (owner: string) => invoke<void>("end_batch", { owner }),
   /** 标签关闭：放开占用，还在事务里的连接由后端丢掉（服务端回滚） */
   releaseOwner: (owner: string) => invoke<void>("release_owner", { owner }),
   /** 界面加载时：之前的占用作废 */
   resetLeases: () => invoke<void>("reset_leases"),
-  cancelQuery: (connId: string, database: Db) => invoke<void>("cancel_query", { connId, database }),
+  cancelQuery: (connId: string, database: Db, tag: string) => invoke<void>("cancel_query", { connId, database, tag }),
+  /** 编辑器补全：库里每张表的列名 */
+  completionSchema: (connId: string, database: Db) =>
+    invoke<{ schema: string; name: string; columns: string[] }[]>("completion_schema", { connId, database }),
   listDatabases: (connId: string) => invoke<DatabaseList>("list_databases", { connId }),
   listSchemas: (connId: string, database: Db) => invoke<SchemaInfo[]>("list_schemas", { connId, database }),
   listTables: (connId: string, database: Db, schema: string) =>
     invoke<TableInfo[]>("list_tables", { connId, database, schema }),
   tableStructure: (connId: string, database: Db, schema: string, table: string) =>
     invoke<TableStructure>("table_structure", { connId, database, schema, table }),
-  browseTable: (connId: string, database: Db, request: BrowseRequest, onEvent: (e: QueryEvent) => void) =>
-    invoke<{ summary: QuerySummary; sql: string }>("browse_table", { connId, database, request, onEvent: channel(onEvent) }),
+  browseTable: (connId: string, database: Db, request: BrowseRequest, onEvent: (e: QueryEvent) => void, tag: string) =>
+    invoke<{ summary: QuerySummary; sql: string }>("browse_table", { connId, database, request, onEvent: channel(onEvent), tag }),
   countRows: (connId: string, database: Db, schema: string, table: string, filters: Filter[]) =>
     invoke<number>("count_rows", { connId, database, schema, table, filters }),
   estimateRows: (connId: string, database: Db, schema: string, table: string, filters: Filter[]) =>
@@ -157,6 +163,8 @@ export const api = {
   aiOverview: () => invoke<AiOverview>("ai_overview"),
   aiSetEnabled: (enabled: boolean) => invoke<void>("ai_set_enabled", { enabled }),
   aiSetRecordHistory: (on: boolean) => invoke<void>("ai_set_record_history", { on }),
+  aiSetOnePassword: (on: boolean) => invoke<void>("ai_set_onepassword", { on }),
+  aiSetOrganize: (on: boolean) => invoke<void>("ai_set_organize", { on }),
   aiSetAccess: (connId: string, access: boolean) => invoke<void>("ai_set_access", { connId, access }),
   aiRules: (connId: string) => invoke<AiPolicy>("ai_rules", { connId }),
   aiTableRules: (connId: string, database: Db, schema: string, table: string) =>
@@ -187,6 +195,7 @@ export const api = {
   ddlApply: (connId: string, database: Db, statements: string[]) => invoke<ApplyResult>("ddl_apply", { connId, database, statements }),
   /** 由后端写剪贴板：异步拿到数据后 WebView 自己写会被拒绝 */
   clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
+  clipboardRead: () => invoke<string>("clipboard_read"),
   // MongoDB：文档用 Canonical Extended JSON 传递
   mongoOverview: (connId: string) => invoke<MongoTopology>("mongo_overview", { connId }),
   mongoDatabases: (connId: string) => invoke<MongoDbInfo[]>("mongo_databases", { connId }),

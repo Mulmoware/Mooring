@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CanvasGrid, DEFAULT_VALUE, type GridEdit, type GridFind } from "@/grid/CanvasGrid";
+import { CanvasGrid, DEFAULT_VALUE, blockSize, type CellBlock, type GridEdit, type GridFind, type GridPick } from "@/grid/CanvasGrid";
 import { useLocale, useT, type T } from "@/i18n";
 import { api, toAppError } from "@/lib/api";
 import { formatInt, qualifiedName } from "@/lib/format";
@@ -101,6 +101,8 @@ function FilterBar({
   hint,
   onAddRow,
   onFind,
+  hidden,
+  onShowHidden,
 }: {
   tab: Tab;
   tt: TableTab;
@@ -109,6 +111,8 @@ function FilterBar({
   hint: boolean;
   onAddRow?: () => void;
   onFind?: () => void;
+  hidden: number;
+  onShowHidden: () => void;
 }) {
   const t = useT();
   const [adding, setAdding] = useState(false);
@@ -151,6 +155,16 @@ function FilterBar({
           {t("filter.add")}
         </button>
       )}
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={onShowHidden}
+          title={t("pick.showHiddenTip")}
+          className="h-7 rounded-[14px] border border-bd bg-transparent px-2.5 text-xs text-mu hover:text-tx"
+        >
+          {t("pick.hidden", { n: hidden })}
+        </button>
+      )}
       <div className="flex-1" />
       {hint && <span className="shrink-0 text-xs text-mu">{t("edit.hint")}</span>}
       {onAddRow && (
@@ -169,7 +183,7 @@ function FilterBar({
       <button
         type="button"
         disabled={!tt.sql}
-        onClick={() => actions.openSqlTab(tab.connId, tt.sql + ";")}
+        onClick={() => actions.openSqlTab(tab.connId, tt.sql + ";", tt.database)}
         className={BTN}
       >
         {t("filter.openInQuery")}
@@ -397,7 +411,54 @@ async function rowValues(p: Pending, rowCount: number, row: number): Promise<Cel
   return orig.map((v, i) => (i in edits ? edits[i] : v));
 }
 
-type MenuAt = { row: number; col: number; x: number; y: number; value: Cell | undefined };
+interface PickBarProps {
+  title: string;
+  sub: string;
+  actions: { label: string; act: () => void; danger?: boolean }[];
+  onClose: () => void;
+  closeLabel: string;
+}
+
+/** 选中整行 / 整列后，表格底部浮出的操作栏 */
+function PickBar({ title, sub, actions: acts, onClose, closeLabel }: PickBarProps) {
+  return (
+    <div
+      role="toolbar"
+      aria-label={title}
+      className="absolute bottom-3.5 left-1/2 z-[15] flex -translate-x-1/2 items-center gap-1.5 rounded-xl border border-bd bg-menu py-1.5 pr-1.5 pl-3.5 whitespace-nowrap shadow-[0_12px_32px_var(--shadow)] backdrop-blur-[24px] backdrop-saturate-[1.3]"
+    >
+      <b className="font-semibold">{title}</b>
+      {sub && <span className="mr-1.5 font-mono text-xs text-mu">{sub}</span>}
+      {acts.map((a) => (
+        <button
+          key={a.label}
+          type="button"
+          onClick={a.act}
+          className={cn(
+            "h-7 rounded-[7px] border px-2.5 text-[12.5px]",
+            a.danger ? "border-prod font-semibold text-prod hover:bg-prod-soft" : "border-bd text-tx hover:bg-sel/60",
+          )}
+        >
+          {a.label}
+        </button>
+      ))}
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label={closeLabel}
+        title={`${closeLabel} Esc`}
+        className="flex size-7 items-center justify-center rounded-[7px] text-mu hover:bg-sel/60"
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" aria-hidden>
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
+/** block：右键时选中的格子（多于一格时菜单里的操作对整块生效） */
+type MenuAt = { row: number; col: number; x: number; y: number; value: Cell | undefined; block: CellBlock };
 
 /** 需要确认时才去生成语句预览，不需要时不多跑一趟后端 */
 async function previewIfNeeded(conn: Parameters<typeof needsWriteConfirm>[0], fn: () => Promise<string>) {
@@ -417,12 +478,16 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const [reveal, setReveal] = useState<{ row: number; seq: number } | undefined>();
   const [editAt, setEditAt] = useState<{ row: number; col: number; seq: number } | undefined>();
+  const [pasteSeq, setPasteSeq] = useState(0);
   const [showSql, setShowSql] = useState(true);
   const [stmts, setStmts] = useState<EditStatement[] | null>(null);
   const [previewError, setPreviewError] = useState<AppError | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  // 点行号、列名选中的整行 / 整列；换一页、换结果时清掉
+  const [pick, setPick] = useState<GridPick>({ rows: [], cols: [] });
+  const [hiddenCols, setHiddenCols] = useState<number[]>([]);
 
   const columnNames = st?.columns.map((c) => c.name) ?? (run.kind === "done" ? run.summary.columns.map((c) => c.name) : []);
   const columns = run.kind === "done" ? run.summary.columns : [];
@@ -547,8 +612,9 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
 
   // ---- 修改 ----
   const isDeleted = (row: number) => row < rowCount && !!pending.deleted[row];
+  // 隐藏的列看不见：所有写入口（编辑、粘贴、填值、⌘0 设为 NULL）都不改它
   const canEdit = (row: number, col: number) =>
-    info.editable && !isDeleted(row) && (row >= rowCount || !keyCols.includes(col));
+    info.editable && !isDeleted(row) && !hiddenCols.includes(col) && (row >= rowCount || !keyCols.includes(col));
   /** 设一格的值；已有行改回原值时去掉这条修改 */
   const setCell = (row: number, col: number, v: Cell, original?: Cell) => {
     up((p) => {
@@ -564,6 +630,92 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
       return { ...p, cells };
     });
   };
+  /**
+   * 一次改多格（选中多格后输入、粘贴、设为 NULL 等）：改不了的格（主键、待删除的行）跳过；
+   * 改回原值的格去掉修改。全部在一次更新里完成。
+   */
+  const setMany = async (entries: { row: number; col: number; value: Cell }[]) => {
+    const ok = entries.filter((e) => canEdit(e.row, e.col));
+    const skipped = entries.length - ok.length;
+    if (!ok.length) {
+      if (skipped) say(t("edit.fillNone"));
+      return;
+    }
+    // 已有行的原值（表格里的是截断过的，要比较完整值）
+    const existing = ok.filter((e) => e.row < rowCount).map((e) => e.row);
+    const first = existing.length ? Math.min(...existing) : 0;
+    const orig = existing.length
+      ? await api.fetchRows(resultId, first, Math.max(...existing) - first + 1, 100_000).catch(() => null)
+      : [];
+    up((p) => {
+      const cells = { ...p.cells };
+      const added = p.added.map((r) => r.slice());
+      for (const { row, col, value } of ok) {
+        if (row >= rowCount) {
+          const r = added[row - rowCount];
+          if (r) r[col] = value;
+          continue;
+        }
+        const rowEdits = { ...(cells[row] ?? {}) };
+        const o = orig?.[row - first]?.[col];
+        if (orig && o !== undefined && value === o) delete rowEdits[col];
+        else rowEdits[col] = value;
+        if (Object.keys(rowEdits).length) cells[row] = rowEdits;
+        else delete cells[row];
+      }
+      return { ...p, cells, added };
+    });
+    if (skipped) say(t("edit.filledSkipped", { n: ok.length, m: skipped }));
+    else if (ok.length > 1) say(t("edit.filled", { n: ok.length }));
+  };
+  const cellsOf = (b: CellBlock) => b.rows.flatMap((row) => b.cols.map((col) => ({ row, col })));
+  /** 撤销一块格子里的修改 */
+  const undoBlock = (b: CellBlock) =>
+    up((p) => {
+      const cells = { ...p.cells };
+      for (const row of b.rows) {
+        if (!cells[row]) continue;
+        const rowEdits = { ...cells[row] };
+        for (const col of b.cols) delete rowEdits[col];
+        if (Object.keys(rowEdits).length) cells[row] = rowEdits;
+        else delete cells[row];
+      }
+      return { ...p, cells };
+    });
+  /** 删除 / 撤销删除这些行：有没删的就全部标删除，全都删了就全部撤销；新增行直接移除 */
+  const toggleDeleteRows = (rows: number[]) => {
+    if (!info.editable) return;
+    if (rows.length === 1) return toggleDelete(rows[0]);
+    up((p) => {
+      const old = rows.filter((r) => r < rowCount);
+      const allDeleted = old.every((r) => p.deleted[r]);
+      const deleted = { ...p.deleted };
+      for (const r of old) {
+        if (allDeleted) delete deleted[r];
+        else deleted[r] = true;
+      }
+      const drop = new Set(rows.filter((r) => r >= rowCount).map((r) => r - rowCount));
+      return { ...p, deleted, added: p.added.filter((_, i) => !drop.has(i)) };
+    });
+  };
+  /** 一块格子的文字（制表符分列、换行分行），带上未提交的修改 */
+  const copyBlock = async (b: CellBlock) => {
+    const lines: string[] = [];
+    for (const row of b.rows) {
+      const vals = await rowValues(pending, rowCount, row);
+      lines.push(
+        b.cols
+          .map((c) => {
+            const v = vals[c];
+            return v === null ? "NULL" : v === DEFAULT_VALUE ? "DEFAULT" : (v ?? "").replace(/\r?\n/g, " ").replace(/\t/g, " ");
+          })
+          .join("\t"),
+      );
+    }
+    await api.clipboardWrite(lines.join("\n"));
+    say(t("edit.copiedCells", { n: blockSize(b) }));
+  };
+
   const undoCell = (row: number, col: number) =>
     up((p) => {
       const rowEdits = { ...(p.cells[row] ?? {}) };
@@ -677,7 +829,8 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
           deleted: isDeleted,
           canEdit,
           full: (row, col) => api.fetchRow(resultId, row).then((r) => r[col] ?? null),
-          commit: (row, col, text, original) => setCell(row, col, text, original),
+          commit: (row, col, text, original) => void (canEdit(row, col) && setCell(row, col, text, original)),
+          setMany: (entries) => void setMany(entries),
           toggleDelete,
           keyCols,
           labels: {
@@ -686,10 +839,17 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
             newRow: t("edit.newRow"),
             deleteRow: t("edit.deleteRow"),
             undoDelete: t("edit.undoDelete"),
+            fill: (n) => t("edit.fillHint", { n }),
           },
-          onKey: (e, row, col) => {
+          onKey: (e, row, col, block) => {
             const mod = e.metaKey || e.ctrlKey;
             if (!mod) return false;
+            // 选中了多格：⌘0、⌘Z、⌘⌫ 对整块生效
+            if (blockSize(block) > 1) {
+              if (e.key === "0") return void setMany(cellsOf(block).map((c) => ({ ...c, value: null }))), true;
+              if (e.key.toLowerCase() === "z" && !e.shiftKey) return undoBlock(block), true;
+              if (e.key === "Backspace") return toggleDeleteRows(block.rows), true;
+            }
             if (e.key === "0" && canEdit(row, col)) return setCell(row, col, null), true;
             if (e.key.toLowerCase() === "z" && !e.shiftKey && row < rowCount && pending.cells[row] && col in pending.cells[row])
               return undoCell(row, col), true;
@@ -699,11 +859,13 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
           },
           reveal,
           editAt,
+          pasteSeq,
         }
       : undefined;
 
   // ---- 右键菜单 ----
   const menuItems = (m: MenuAt): MenuItem[] => {
+    if (blockSize(m.block) > 1) return blockMenuItems(m);
     const col = columns[m.col];
     const isNew = m.row >= rowCount;
     const del = isDeleted(m.row);
@@ -765,11 +927,208 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
         : []),
     ];
   };
+  /** 选中多格时的右键菜单：对整块生效 */
+  const blockMenuItems = (m: MenuAt): MenuItem[] => {
+    const b = m.block;
+    const cells = cellsOf(b);
+    const editable = cells.filter((c) => canEdit(c.row, c.col)).length;
+    const fill = (value: Cell) => void setMany(cells.map((c) => ({ ...c, value })));
+    const hasEdit = cells.some((c) => c.row < rowCount && pending.cells[c.row] && c.col in pending.cells[c.row]);
+    const anyNotNull = b.cols.some((c) => !!st?.columns.find((x) => x.name === columns[c]?.name)?.notNull);
+    const del = b.rows.every((r) => isDeleted(r));
+    return [
+      {
+        label: t("edit.menu.fillMany", { n: editable }),
+        keys: "Enter",
+        disabled: !editable,
+        act: () => setEditAt((a) => ({ row: m.row, col: m.col, seq: (a?.seq ?? 0) + 1 })),
+      },
+      { label: t("edit.menu.null"), keys: "⌘0", disabled: !editable || anyNotNull, act: () => fill(null) },
+      { label: t("edit.menu.default"), disabled: !editable, act: () => fill(DEFAULT_VALUE) },
+      { label: t("edit.menu.empty"), disabled: !editable, act: () => fill("") },
+      { label: t("edit.menu.undoMany"), keys: "⌘Z", disabled: !hasEdit, act: () => undoBlock(b) },
+      { sep: true },
+      { label: t("edit.menu.copyCells"), keys: "⌘C", act: () => void copyBlock(b) },
+      { label: t("edit.menu.paste"), keys: "⌘V", disabled: !info.editable, act: () => setPasteSeq((n) => n + 1) },
+      ...(info.editable
+        ? ([
+            { sep: true },
+            {
+              label: del ? t("edit.menu.undoDeleteRows", { n: b.rows.length }) : t("edit.menu.deleteRows", { n: b.rows.length }),
+              keys: "⌘⌫",
+              danger: !del,
+              act: () => toggleDeleteRows(b.rows),
+            },
+          ] as MenuItem[])
+        : []),
+    ];
+  };
   const menuTitle = (m: MenuAt) => {
+    if (blockSize(m.block) > 1) return t("edit.menu.titleMany", { n: blockSize(m.block), rows: m.block.rows.length, cols: m.block.cols.length });
     const col = columns[m.col];
     const rowLabel = m.row >= rowCount ? t("edit.newRowN", { n: m.row - rowCount + 1 }) : t("edit.rowN", { n: tt.page * tt.pageSize + m.row + 1 });
     return t("edit.menu.title", { col: col.name, row: rowLabel, value: shownValue(m.value, col.kind === "number") });
   };
+
+  // ---- 选中整行 / 整列后的操作栏 ----
+  const colKey = columns.map((c) => c.name).join("\u0000");
+  useEffect(() => setPick({ rows: [], cols: [] }), [resultId]);
+  useEffect(() => setHiddenCols([]), [colKey]);
+  /** 这些行当前的值（完整值，叠加未提交的修改；新增行直接取） */
+  const valuesOf = async (rows: number[]): Promise<Cell[][]> => {
+    const old = rows.filter((r) => r < rowCount);
+    const first = old.length ? Math.min(...old) : 0;
+    const got = old.length ? await api.fetchRows(resultId, first, Math.max(...old) - first + 1, 100_000) : [];
+    return rows.map((r) => {
+      if (r >= rowCount) return pending.added[r - rowCount] ?? [];
+      const e = pending.cells[r] ?? {};
+      return (got[r - first] ?? []).map((v, i) => (i in e ? e[i] : v));
+    });
+  };
+  const keyIdx = keyCols.length === 1 ? keyCols[0] : -1;
+  const [pickSub, setPickSub] = useState("");
+  const pickRowsKey = pick.rows.join(",");
+  useEffect(() => {
+    setPickSub("");
+    if (!pick.rows.length) return;
+    const ends = [pick.rows[0], pick.rows[pick.rows.length - 1]];
+    const label = (r: number, v: Cell[] | undefined) =>
+      r >= rowCount ? t("edit.newRowN", { n: r - rowCount + 1 }) : keyIdx >= 0 ? (v?.[keyIdx] ?? "NULL") : String(tt.page * tt.pageSize + r + 1);
+    let live = true;
+    void valuesOf(ends).then((vals) => {
+      if (!live) return;
+      const a = label(ends[0], vals[0]);
+      const b = label(ends[1], vals[1]);
+      const name = keyIdx >= 0 ? columns[keyIdx].name : t("pick.rowNo");
+      setPickSub(`${name} ${a === b ? a : `${a}–${b}`}`);
+    });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pickRowsKey, pending.rev]);
+  const [colStats, setColStats] = useState<{ n: number; uniq: number; nulls: number } | null>(null);
+  useEffect(() => {
+    setColStats(null);
+    if (pick.cols.length !== 1 || !resultId) return;
+    const c = pick.cols[0];
+    let live = true;
+    const rows: number[] = [];
+    for (let r = 0; r < rowCount + pending.added.length; r++) if (!pending.deleted[r]) rows.push(r);
+    void valuesOf(rows).then((vals) => {
+      if (!live) return;
+      const vs = vals.map((v) => v[c]);
+      setColStats({ n: vs.length, uniq: new Set(vs.map((v) => (v === null ? "\u0000null" : v))).size, nulls: vs.filter((v) => v === null).length });
+    });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pick.cols.join(","), resultId, pending.rev]);
+  const engine = engineOf(tab.connId);
+  const clearPick = () => setPick({ rows: [], cols: [] });
+  const insertOf = (vals: Cell[]) =>
+    `INSERT INTO ${qualifiedName(tt.schema, tt.name, engine)} (${columns.map((c) => quoteIdent(engine, c.name)).join(", ")})\nVALUES (${columns
+      .map((c, i) => (vals[i] === DEFAULT_VALUE ? "DEFAULT" : sqlLiteral(vals[i], c)))
+      .join(", ")});`;
+  const csvCell = (v: Cell) => {
+    if (v === null) return "";
+    const x = v === DEFAULT_VALUE ? "DEFAULT" : v;
+    // 和导出 CSV 一样防公式注入（OWASP CSV Injection）：像公式的值放进引号，前面加制表符，表格软件当文本
+    const formula = /^\s*[=+\-@＝＋－＠]/.test(x) && !/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(x);
+    if (formula) return `"\t${x.replace(/"/g, '""')}"`;
+    return /[",\r\n]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x;
+  };
+  const copyRows = async (kind: "insert" | "json" | "csv") => {
+    const vals = await valuesOf(pick.rows);
+    const text =
+      kind === "insert"
+        ? vals.map(insertOf).join("\n")
+        : kind === "json"
+          ? JSON.stringify(
+              vals.map((v) => Object.fromEntries(columns.map((c, i) => [c.name, v[i] === DEFAULT_VALUE ? null : jsonValue(v[i], c)]))),
+              null,
+              2,
+            )
+          : [columns.map((c) => csvCell(c.name)).join(","), ...vals.map((v) => v.map(csvCell).join(","))].join("\n");
+    await api.clipboardWrite(text);
+    say(t(`pick.copied.${kind}`, { n: vals.length }));
+  };
+  const copyColumn = async (asIn: boolean) => {
+    const cs = pick.cols;
+    if (!cs.length) return;
+    const rows: number[] = [];
+    for (let r = 0; r < rowCount + pending.added.length; r++) if (!pending.deleted[r]) rows.push(r);
+    const all = await valuesOf(rows);
+    if (cs.length > 1) {
+      // 多列：制表符分列，第一行是列名，可以直接贴进表格软件
+      const show = (v: Cell) => (v === null ? "NULL" : v === DEFAULT_VALUE ? "DEFAULT" : v.replace(/\r?\n/g, " ").replace(/\t/g, " "));
+      const text = [cs.map((c) => columns[c].name).join("\t"), ...all.map((v) => cs.map((c) => show(v[c])).join("\t"))].join("\n");
+      await api.clipboardWrite(text);
+      say(t("pick.copied.cols", { n: cs.length, rows: all.length }));
+      return;
+    }
+    const c = cs[0];
+    const vs = all.map((v) => v[c]).filter((v) => v !== DEFAULT_VALUE);
+    const col = columns[c];
+    const text = asIn
+      ? `${quoteIdent(engine, col.name)} IN (${[...new Set(vs.filter((v) => v !== null))].map((v) => sqlLiteral(v, col)).join(", ")})`
+      : vs.map((v) => (v === null ? "NULL" : v)).join("\n");
+    await api.clipboardWrite(text);
+    say(asIn ? t("pick.copied.in", { col: col.name }) : t("pick.copied.col", { n: vs.length }));
+  };
+  const colEditable = pick.cols.length > 0 && info.editable && pick.cols.every((c) => !keyCols.includes(c));
+  const liveCount = rowCount + pending.added.length - Object.keys(pending.deleted).length;
+  const pickBar: PickBarProps =
+    pick.rows.length > 0
+      ? {
+          title: t("pick.rows", { n: pick.rows.length }),
+          sub: pickSub,
+          actions: [
+            { label: t("pick.copyInsert"), act: () => void copyRows("insert") },
+            { label: t("pick.copyJson"), act: () => void copyRows("json") },
+            { label: t("pick.copyCsv"), act: () => void copyRows("csv") },
+            ...(info.editable
+              ? [
+                  {
+                    label: t("pick.delete", { n: pick.rows.length }),
+                    danger: true,
+                    act: () => {
+                      toggleDeleteRows(pick.rows.filter((r) => !isDeleted(r)));
+                      clearPick();
+                    },
+                  },
+                ]
+              : []),
+          ],
+          onClose: clearPick,
+          closeLabel: t("pick.clear"),
+        }
+      : {
+          title: pick.cols.length === 1 ? t("pick.col", { col: columns[pick.cols[0]]?.name ?? "" }) : t("pick.cols", { n: pick.cols.length }),
+          sub:
+            pick.cols.length === 1
+              ? colStats
+                ? t("pick.colStats", { n: colStats.n, uniq: colStats.uniq, nulls: colStats.nulls })
+                : ""
+              : t("pick.colsSub", { names: pick.cols.map((c) => columns[c]?.name).join(", "), n: liveCount }),
+          actions: [
+            { label: pick.cols.length === 1 ? t("pick.copyCol") : t("pick.copyCols"), act: () => void copyColumn(false) },
+            ...(pick.cols.length === 1 ? [{ label: t("pick.copyIn"), act: () => void copyColumn(true) }] : []),
+            ...(colEditable
+              ? [{ label: pick.cols.length === 1 ? t("pick.setAll") : t("pick.setAllMany"), act: () => setEditAt((a) => ({ row: 0, col: pick.cols[0], seq: (a?.seq ?? 0) + 1 })) }]
+              : []),
+            {
+              label: pick.cols.length === 1 ? t("pick.hide") : t("pick.hideMany"),
+              act: () => {
+                setHiddenCols((h) => [...h, ...pick.cols]);
+                clearPick();
+              },
+            },
+          ],
+          onClose: clearPick,
+          closeLabel: t("pick.clear"),
+        };
 
   let body: React.ReactNode;
   if (run.kind === "done") {
@@ -782,10 +1141,14 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
         onSort={onSort}
         onSelectRow={(r) => actions.setDetailRow(tab.id, r)}
         onSelectRows={(r) => setSelectedRows(tab.id, run.summary.resultId, r)}
-        onCellMenu={(row, col, x, y, value) => setMenu({ row, col, x, y, value })}
+        onCellMenu={(row, col, x, y, value, block) => setMenu({ row, col, x, y, value, block })}
         edit={gridEdit}
         rows={shownRows}
         find={gridFind}
+        pick={pick}
+        onPick={setPick}
+        hidden={hiddenCols}
+        rowBase={tt.page * tt.pageSize}
       />
     );
   } else if (run.kind === "error") {
@@ -825,9 +1188,11 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
         tt={tt}
         columns={columnNames}
         locked={dirty}
-        hint={info.editable && run.kind === "done"}
+        hint={run.kind === "done"}
         onAddRow={info.editable && run.kind === "done" ? () => addRow() : undefined}
         onFind={run.kind === "done" ? openFind : undefined}
+        hidden={hiddenCols.length}
+        onShowHidden={() => setHiddenCols([])}
       />
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
@@ -853,7 +1218,10 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
               serverBlocked={serverBlocked}
             />
           )}
-          {body}
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            {body}
+            {run.kind === "done" && (pick.rows.length > 0 || pick.cols.length > 0) && <PickBar {...pickBar} />}
+          </div>
         </div>
         {run.kind === "done" && tt.detailRow !== null && tt.detailRow < run.summary.rows && (
           <RowDetail

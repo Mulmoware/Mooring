@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { EditorState, RangeSet, StateEffect, StateField, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, RangeSet, StateEffect, StateField, type Extension } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -14,7 +14,8 @@ import {
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { HighlightStyle, syntaxHighlighting, bracketMatching } from "@codemirror/language";
-import { PostgreSQL, sql } from "@codemirror/lang-sql";
+import { MySQL, PostgreSQL, sql, type SQLNamespace } from "@codemirror/lang-sql";
+import { autocompletion, closeCompletion, completionKeymap } from "@codemirror/autocomplete";
 import { tags as t } from "@lezer/highlight";
 
 // 颜色全部引用 CSS 变量，切换纸白 / 暖夜时无需重建编辑器。
@@ -35,6 +36,13 @@ const theme = EditorView.theme({
     backgroundColor: "color-mix(in srgb, var(--ac) 32%, var(--surf)) !important",
   },
   ".cm-matchingBracket": { backgroundColor: "var(--ac-soft)", outline: "none" },
+  // 补全弹出框
+  ".cm-tooltip": { backgroundColor: "var(--surf)", border: "1px solid var(--bd)", borderRadius: "8px", boxShadow: "0 8px 24px var(--shadow)", overflow: "hidden" },
+  ".cm-tooltip-autocomplete > ul": { fontFamily: "var(--font-mono)", maxHeight: "16em", padding: "4px 0" },
+  ".cm-tooltip-autocomplete > ul > li": { padding: "2px 10px", color: "var(--tx)" },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "var(--ac-soft)", color: "var(--ac-text)" },
+  ".cm-completionDetail": { color: "var(--mu)", fontStyle: "normal", marginLeft: "8px" },
+  ".cm-completionMatchedText": { textDecoration: "none", fontWeight: "600" },
   ".cm-error-mark": { textDecoration: "underline wavy var(--prod)", textUnderlineOffset: "3px" },
   ".cm-error-line": { backgroundColor: "var(--prod-soft)" },
   ".cm-error-gutter": { width: "20px" },
@@ -172,15 +180,35 @@ export interface EditorHandle {
   view: EditorView;
 }
 
+/** 补全用的库结构：方言、库里的表和列、不写 schema 时默认的那个 */
+export interface SqlCompletion {
+  dialect: "postgres" | "mysql";
+  /** { schema: { 表: [列…] } } */
+  schema?: SQLNamespace;
+  defaultSchema?: string;
+}
+
+/** 语言设置（方言、补全用的表和列）放在单独的格子里，换库时只换这一块，不重建编辑器 */
+const langConf = new Compartment();
+const langOf = (c: SqlCompletion | undefined) =>
+  sql({
+    dialect: c?.dialect === "mysql" ? MySQL : PostgreSQL,
+    upperCaseKeywords: true,
+    schema: c?.schema,
+    defaultSchema: c?.defaultSchema,
+  });
+
 interface Props {
   tabId: string;
+  completion?: SqlCompletion;
   initialDoc: string;
   onChange: (doc: string) => void;
   onCursor: (line: number, col: number) => void;
   onRun: (sql: string, offset: number) => void;
   onCancel: () => void;
   /** key：报错语句的执行标记；文本在运行期间改过时按标记移动的距离平移 */
-  errorRange: { from: number; to: number; key?: string } | null;
+  /** stmt：报错的那条语句和它执行时的位置，用来核对文本还在不在 */
+  errorRange: { from: number; to: number; key?: string; stmt?: { from: number; text: string } } | null;
   runMarks: RunMark[];
   handleRef?: React.RefObject<EditorHandle | null>;
 }
@@ -188,7 +216,7 @@ interface Props {
 /** 每个标签保留各自的 EditorState（撤销历史、光标），切换标签时换回去。 */
 const states = new Map<string, EditorState>();
 
-export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCancel, errorRange, runMarks, handleRef }: Props) {
+export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCancel, errorRange, runMarks, handleRef, completion }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const cb = useRef({ onChange, onCursor, onRun, onCancel });
@@ -215,12 +243,15 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
         st.selection.ranges.some((r) => !r.empty) ? { class: "cm-has-selection" } : ({} as Record<string, string>),
       ),
       bracketMatching(),
-      sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
+      langConf.of(langOf(completion)),
+      // 打字时弹出关键字、表名、列名；Tab 或回车选中，Esc 关掉
+      autocompletion({ activateOnTyping: true, icons: false }),
       syntaxHighlighting(highlight),
       theme,
       keymap.of([
         { key: "Mod-Enter", run: runKey, preventDefault: true },
         { key: "Mod-.", run: () => (cb.current.onCancel(), true), preventDefault: true },
+        ...completionKeymap,
         indentWithTab,
         ...defaultKeymap,
         ...historyKeymap,
@@ -248,6 +279,14 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId]);
 
+  // 换了库或表结构加载好：换上新的补全数据
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: langConf.reconfigure(langOf(completion)) });
+    closeCompletion(view);
+  }, [completion, tabId]);
+
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
@@ -264,7 +303,10 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
       const shift = m ? m.at - m.from : 0;
       const len = view.state.doc.length;
       const from = errorRange.from + shift;
-      if (from >= 0 && from <= len) range = { from, to: Math.min(errorRange.to + shift, len) };
+      // 运行期间改了这条语句里面的文字：报错位置已经对不上，不标
+      const st = errorRange.stmt;
+      const same = !st || view.state.sliceDoc(st.from + shift, st.from + shift + st.text.length) === st.text;
+      if (same && from >= 0 && from <= len) range = { from, to: Math.min(errorRange.to + shift, len) };
     }
     view.dispatch({ effects: setErrorRange.of(range) });
   }, [errorRange, tabId]);

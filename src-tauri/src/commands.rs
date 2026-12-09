@@ -105,8 +105,8 @@ impl Session {
     }
 }
 
-pub struct SessionEntry {
-    session: Arc<Session>,
+struct SessionEntry<S = Session> {
+    session: Arc<S>,
     /// 上次取用的时间；闲置超过 IDLE_CHECK 再用时先探活
     used: Instant,
 }
@@ -126,11 +126,9 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct AppState {
     pub configs: ConfigStore,
     /// 会话按 连接 / 数据库 / 用途 区分，见 session_key
-    pub sessions: Mutex<HashMap<String, SessionEntry>>,
-    /// 正在执行查询的会话；同一会话同时只跑一条，取消才不会误伤别的语句。
-    pub running: Mutex<HashSet<String>>,
-    /// 查询标签对会话的占用：会话键 → 占用（见 Lease）
-    leases: Mutex<HashMap<String, Lease>>,
+    sessions: Mutex<HashMap<String, SessionEntry>>,
+    /// 查询准入、执行收尾和标签关闭使用同一把锁。需要同时读写会话缓存时，先锁 queries，再锁 sessions。
+    queries: Mutex<QueryState<Session>>,
     pub results: ResultStore,
     pub history: HistoryStore,
     /// AI（MCP）访问规则
@@ -178,8 +176,7 @@ impl AppState {
         Self {
             configs,
             sessions: Mutex::default(),
-            running: Mutex::default(),
-            leases: Mutex::default(),
+            queries: Mutex::default(),
             results: ResultStore::default(),
             history,
             ai,
@@ -187,10 +184,6 @@ impl AppState {
             connections: Mutex::default(),
             keychain: Mutex::default(),
         }
-    }
-
-    fn live(&self, key: &str) -> Option<Arc<Session>> {
-        self.live_entry(key, None).map(|(s, _)| s)
     }
 
     /// 还没断开的会话和它的闲置时长；顺便把取用时间更新为现在
@@ -213,17 +206,8 @@ impl AppState {
         }
     }
 
-    /// 只移除仍是这一条的会话（期间可能已有别的请求重连换上了新的）
-    /// 会话还是这个键当前在用的那个（没被丢弃、没被换掉）
-    fn is_current(&self, key: &str, s: &Arc<Session>) -> bool {
-        self.sessions.lock().get(key).is_some_and(|e| Arc::ptr_eq(&e.session, s))
-    }
-
     fn evict(&self, key: &str, s: &Arc<Session>) {
-        let mut sessions = self.sessions.lock();
-        if sessions.get(key).is_some_and(|e| Arc::ptr_eq(&e.session, s)) {
-            sessions.remove(key);
-        }
+        evict_session(&mut self.sessions.lock(), key, s);
     }
 
     /// 连接的任一会话还活着就算已连接，返回其服务端版本
@@ -309,6 +293,12 @@ impl AppState {
         }
     }
 
+    /// 改连接配置（分组等）时持有连接表的锁，和打开、保存、删除连接互斥
+    pub(crate) fn config_change<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _changes = self.connections.lock();
+        f()
+    }
+
     pub(crate) async fn session(&self, id: &str, db: Option<&str>, purpose: Purpose) -> AppResult<(Arc<Session>, String)> {
         let open_lock = {
             let mut connections = self.connections.lock();
@@ -317,7 +307,7 @@ impl AppState {
                 return Err(AppError::Invalid(Reason::VaultUnlinkPending));
             }
             let key = session_key(id, &Self::resolve_db(&cfg, db), purpose);
-            let max_idle = (!self.running.lock().contains(&key)).then_some(IDLE_CHECK);
+            let max_idle = (!self.queries.lock().running.contains_key(&key)).then_some(IDLE_CHECK);
             if let Some((s, _)) = self.live_entry(&key, max_idle) {
                 return Ok((s, key));
             }
@@ -341,7 +331,7 @@ impl AppState {
         if let Some((s, idle)) = live {
             // 正在执行查询的会话不探活：MySQL 的 ping 要等查询结束，而且它正在用说明连接是好的
             let limit = PING_TIMEOUT.min(Duration::from_secs(u64::from(s.connect_timeout().max(1))));
-            let running = self.running.lock().contains(&key);
+            let running = self.queries.lock().running.contains_key(&key);
             let alive = idle < IDLE_CHECK || running || matches!(tokio::time::timeout(limit, s.ping()).await, Ok(Ok(())));
             let mut connections = self.connections.lock();
             Self::connection_for_open(&mut connections, id, &open_lock)?;
@@ -437,6 +427,13 @@ pub fn add_group(state: State<'_, AppState>, name: String) -> AppResult<Vec<Stri
 pub fn remove_group(state: State<'_, AppState>, name: String) -> AppResult<Vec<String>> {
     let _changes = state.connections.lock();
     state.configs.remove_group(&name)?;
+    Ok(state.configs.groups())
+}
+
+#[tauri::command]
+pub fn rename_group(state: State<'_, AppState>, from: String, to: String) -> AppResult<Vec<String>> {
+    let _changes = state.connections.lock();
+    state.configs.rename_group(&from, &to)?;
     Ok(state.configs.groups())
 }
 
@@ -896,29 +893,204 @@ pub fn disconnect(state: State<'_, AppState>, id: String) {
     state.clear_sessions(&id);
 }
 
-struct RunningGuard<'a> {
+/// 从等待建连到执行结束都登记标签，关闭标签时也能识别尚未开始的查询。
+struct QueryRun<'a> {
     state: &'a AppState,
-    id: String,
+    owner: Option<&'a str>,
+    epoch: u64,
+    key: Option<String>,
 }
 
-impl Drop for RunningGuard<'_> {
-    fn drop(&mut self) {
-        self.state.running.lock().remove(&self.id);
+impl<'a> QueryRun<'a> {
+    fn start(state: &'a AppState, owner: Option<&'a str>) -> AppResult<Self> {
+        let mut queries = state.queries.lock();
+        if let Some(owner) = owner {
+            if queries.owners.closed.contains(owner) {
+                return Err(AppError::Invalid(Reason::TransactionLost));
+            }
+            *queries.owners.running.entry(owner.to_string()).or_default() += 1;
+        }
+        Ok(Self { state, owner, epoch: queries.owners.epoch, key: None })
+    }
+
+    fn admit(&mut self, key: &str, session: &Arc<Session>, tag: Option<&str>, continuing: bool) -> AppResult<Option<TxState>> {
+        let mut queries = self.state.queries.lock();
+        if self.owner.is_some_and(|o| queries.owners.closed.contains(o) || queries.owners.epoch != self.epoch) {
+            return Err(AppError::Invalid(Reason::TransactionLost));
+        }
+        let sessions = self.state.sessions.lock();
+        let previous = queries.admit(&sessions, key, session, self.owner, tag, continuing)?;
+        if previous.is_some() {
+            self.key = Some(key.to_string());
+        }
+        Ok(previous)
+    }
+
+    fn finish(&mut self, outcome: Option<(TxState, bool)>) {
+        if self.owner.is_none() && self.key.is_none() {
+            return;
+        }
+        let mut queries = self.state.queries.lock();
+        let gone = self.owner.take().is_some_and(|owner| queries.owners.finish(owner, self.epoch));
+        if let Some(key) = self.key.take() {
+            queries.finish(&mut self.state.sessions.lock(), &key, outcome, gone);
+        }
     }
 }
 
-/// 在查询会话上执行；同一会话同时只允许一条
+impl Drop for QueryRun<'_> {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+fn current_session<S>(sessions: &HashMap<String, SessionEntry<S>>, key: &str, session: &Arc<S>) -> bool {
+    sessions.get(key).is_some_and(|entry| Arc::ptr_eq(&entry.session, session))
+}
+
+fn evict_session<S>(sessions: &mut HashMap<String, SessionEntry<S>>, key: &str, session: &Arc<S>) {
+    if current_session(sessions, key, session) {
+        sessions.remove(key);
+    }
+}
+
 /// 查询标签对共用会话的占用：标签开了事务、或一批语句还没执行完时，会话归它，别的标签不能插进来
 /// （不然会混进它的事务）。没有超时：由标签结束事务、关闭标签或界面重新加载时放开
-struct Lease {
+struct Lease<S> {
     /// 标签 id
     owner: String,
     /// 占用时的那条连接；连接换了说明事务已经没了
-    session: Arc<Session>,
+    session: Arc<S>,
     /// 按执行过的语句推断的状态，见 track_session
     state: TxState,
     /// 一批语句还没执行完
     hold: bool,
+}
+
+struct RunningQuery<S> {
+    owner: Option<String>,
+    tag: Option<String>,
+    session: Arc<S>,
+    cancel_requested: bool,
+}
+
+struct QueryState<S> {
+    running: HashMap<String, RunningQuery<S>>,
+    leases: HashMap<String, Lease<S>>,
+    // 事务随连接丢失后，只由对应标签在同一个会话键上取走提示。
+    tx_lost: HashSet<(String, String)>,
+    owners: Owners,
+}
+
+impl<S> Default for QueryState<S> {
+    fn default() -> Self {
+        Self { running: HashMap::new(), leases: HashMap::new(), tx_lost: HashSet::new(), owners: Owners::default() }
+    }
+}
+
+impl<S> QueryState<S> {
+    fn admit(
+        &mut self,
+        sessions: &HashMap<String, SessionEntry<S>>,
+        key: &str,
+        session: &Arc<S>,
+        owner: Option<&str>,
+        tag: Option<&str>,
+        continuing: bool,
+    ) -> AppResult<Option<TxState>> {
+        // 会话在等待准入时可能已被换掉，调用方需要重新取用。
+        if !current_session(sessions, key, session) {
+            return Ok(None);
+        }
+        if let Some(owner) = owner
+            && self.tx_lost.remove(&(owner.to_string(), key.to_string()))
+        {
+            return Err(AppError::Invalid(Reason::TransactionLost));
+        }
+        if self.running.contains_key(key) {
+            return Err(AppError::Invalid(Reason::QueryRunning));
+        }
+        if let Some(lease) = self.leases.get(key)
+            && !Arc::ptr_eq(&lease.session, session)
+        {
+            let previous_owner = lease.owner.clone();
+            self.leases.remove(key);
+            if Some(previous_owner.as_str()) == owner {
+                return Err(AppError::Invalid(Reason::TransactionLost));
+            }
+            self.tx_lost.insert((previous_owner, key.to_string()));
+        }
+        let previous = match self.leases.get(key) {
+            Some(lease) if Some(lease.owner.as_str()) == owner => lease.state,
+            Some(_) => return Err(AppError::Invalid(Reason::SessionBusy)),
+            None if continuing => return Err(AppError::Invalid(Reason::TransactionLost)),
+            None => TxState::default(),
+        };
+        self.running.insert(key.to_string(), RunningQuery {
+            owner: owner.map(str::to_string),
+            tag: tag.or(owner).map(str::to_string),
+            session: session.clone(),
+            cancel_requested: false,
+        });
+        Ok(Some(previous))
+    }
+
+    fn request_cancel(&mut self, key: &str, tag: Option<&str>) -> Option<Arc<S>> {
+        let query = self.running.get_mut(key)?;
+        if tag.is_some() && query.tag.as_deref() != tag {
+            return None;
+        }
+        query.cancel_requested = true;
+        Some(query.session.clone())
+    }
+
+    fn finish(&mut self, sessions: &mut HashMap<String, SessionEntry<S>>, key: &str, outcome: Option<(TxState, bool)>, gone: bool) {
+        let Some(query) = self.running.remove(key) else { return };
+        self.leases.remove(key);
+        let needs_lease = outcome.is_none_or(|(state, hold)| state.busy() || hold);
+        // 取消针对物理连接，错误码无法确认是本次请求造成的。收到取消或执行中断后，旧连接不再准入。
+        if query.cancel_requested || outcome.is_none() || (gone && needs_lease) {
+            evict_session(sessions, key, &query.session);
+        }
+        if let Some(owner) = query.owner
+            && needs_lease
+            && !gone
+        {
+            if let Some((state, hold)) = outcome
+                && current_session(sessions, key, &query.session)
+            {
+                self.leases.insert(key.to_string(), Lease { owner, session: query.session, state, hold });
+            } else {
+                self.tx_lost.insert((owner, key.to_string()));
+            }
+        }
+    }
+}
+
+/// 标签执行登记：执行前登记，结束时才知道它中途有没有被关掉
+#[derive(Default)]
+struct Owners {
+    /// 标签 → 正在执行的语句数
+    running: HashMap<String, u32>,
+    /// 有语句在执行时被关掉的标签
+    closed: HashSet<String>,
+    /// 界面重新加载一次加一：之前的标签全部作废
+    epoch: u64,
+}
+
+impl Owners {
+    /// 一条语句结束：返回标签是否已经关了（或界面已重新加载）
+    fn finish(&mut self, owner: &str, epoch: u64) -> bool {
+        let gone = self.closed.contains(owner) || epoch != self.epoch;
+        if let Some(n) = self.running.get_mut(owner) {
+            *n -= 1;
+            if *n == 0 {
+                self.running.remove(owner);
+                self.closed.remove(owner);
+            }
+        }
+        gone
+    }
 }
 
 /// 按执行成功的语句推断会话状态。只认开头的关键字，推断不准时偏向「还在事务里」：
@@ -994,108 +1166,100 @@ pub struct BatchStep {
     pub more: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_on(
     state: &AppState,
     conn_id: &str,
     database: Option<&str>,
+    // PostgreSQL 的 search_path：外层 None 不动它（表数据浏览，SQL 里写明了 schema），Some(None) 为连接默认值
+    schema: Option<Option<&str>>,
     sql: &str,
     on_event: &Channel<QueryEvent>,
     owner: Option<&str>,
     step: Option<BatchStep>,
+    // 取消时用来认这条查询的标签；没给时用 owner
+    tag: Option<&str>,
 ) -> AppResult<QuerySummary> {
     if sql.trim().is_empty() {
         return Err(AppError::Invalid(Reason::EmptySql));
     }
-    // 准入：取会话、核对占用、登记执行，全在占用表的锁里做完，和放开占用、丢弃连接互斥
-    let (session, key, prev) = loop {
+    let mut run = QueryRun::start(state, owner)?;
+    let continuing = step.is_some_and(|step| !step.first);
+    let (session, prev) = loop {
         let (session, key) = state.session(conn_id, database, Purpose::Query).await?;
-        let mut leases = state.leases.lock();
-        // 拿到会话之后它可能刚被丢弃（另一个请求结束了占用并断开连接）：重新取
-        if !state.is_current(&key, &session) {
-            continue;
+        if let Some(previous) = run.admit(&key, &session, tag, continuing)? {
+            break (session, previous);
         }
-        let mut prev = TxState::default();
-        if let Some(l) = leases.get(&key) {
-            let mine = Some(l.owner.as_str()) == owner;
-            if !Arc::ptr_eq(&l.session, &session) {
-                // 占用时的连接已经断开换了新的：那边的事务随连接没了
-                leases.remove(&key);
-                if mine {
-                    return Err(AppError::Invalid(Reason::TransactionLost));
-                }
-            } else if !mine {
-                return Err(AppError::Invalid(Reason::SessionBusy));
-            } else {
-                prev = l.state;
-            }
-        } else if step.is_some_and(|b| !b.first) {
-            // 批次中途占用没了（连接断开或标签被关闭）：前面语句开的事务已经不在了
-            return Err(AppError::Invalid(Reason::TransactionLost));
-        }
-        if !state.running.lock().insert(key.clone()) {
-            return Err(AppError::Invalid(Reason::QueryRunning));
-        }
-        break (session, key, prev);
     };
-    let _guard = RunningGuard { state, id: key.clone() };
     let result = state.results.create();
     let id = result.id.clone();
     let emit = |ev| {
         let _ = on_event.send(ev);
     };
+    // 会话由多个标签共用：先切到这个标签选的库 / schema。一批语句只在第一条前切，批次里的 USE / SET 对后面的语句生效
+    let switch = step.is_none_or(|b| b.first);
     let out = match &*session {
-        Session::Pg(s) => pg::run_query(s, sql, result, emit).await,
-        Session::My(s) => mysql::run_query(s, sql, result, emit).await,
+        Session::Pg(s) => match match schema {
+            Some(want) if switch => s.use_schema(want).await,
+            _ => Ok(()),
+        } {
+            Ok(()) => {
+                let r = pg::run_query(s, sql, result, emit).await;
+                s.note_sql(sql);
+                r
+            }
+            Err(e) => Err(e),
+        },
+        Session::My(s) => match if switch { s.restore_db().await } else { Ok(()) } {
+            Ok(()) => {
+                let r = mysql::run_query(s, sql, result, emit).await;
+                s.note_sql(sql);
+                r
+            }
+            Err(e) => Err(e),
+        },
         Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     };
     if out.is_err() {
         state.results.remove(&id);
     }
     let mut out = out;
-    if let Some(owner) = owner {
-        let mut st = prev;
+    let mut transaction = prev;
+    if owner.is_some() {
         match &out {
-            Ok(_) => track_session(sql, &mut st),
+            Ok(_) => track_session(sql, &mut transaction),
             // PostgreSQL：事务已经出错，还在事务里（要 ROLLBACK）
-            Err(AppError::Db(e)) if e.code == "25P02" => st.in_tx = true,
+            Err(AppError::Db(e)) if e.code == "25P02" => transaction.in_tx = true,
             Err(_) => {}
         }
         if let Ok(summary) = &mut out {
-            summary.in_tx = st.in_tx || st.manual;
-        }
-        let hold = out.is_ok() && step.is_some_and(|b| b.more);
-        let mut leases = state.leases.lock();
-        // 执行期间占用被放开、连接被丢弃（比如标签关了）：不再登记
-        let ours = leases.get(&key).is_none_or(|l| l.owner == owner);
-        if ours {
-            if (st.busy() || hold) && state.is_current(&key, &session) && !session.is_closed() {
-                leases.insert(key.clone(), Lease { owner: owner.to_string(), session: session.clone(), state: st, hold });
-            } else {
-                leases.remove(&key);
-            }
+            summary.in_tx = transaction.in_tx || transaction.manual;
         }
     }
+    let hold = out.is_ok() && step.is_some_and(|step| step.more);
+    run.finish(Some((transaction, hold)));
     out
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     state: State<'_, AppState>,
     conn_id: String,
     database: Option<String>,
+    schema: Option<String>,
     sql: String,
     on_event: Channel<QueryEvent>,
     owner: Option<String>,
     step: Option<BatchStep>,
 ) -> AppResult<QuerySummary> {
-    run_on(&state, &conn_id, database.as_deref(), &sql, &on_event, owner.as_deref(), step).await
+    run_on(&state, &conn_id, database.as_deref(), Some(schema.as_deref()), &sql, &on_event, owner.as_deref(), step, None).await
 }
 
 /// 一批语句执行完（或停下）：不再为批次占着；标签还在事务里的话继续占用
 #[tauri::command]
 pub fn end_batch(state: State<'_, AppState>, owner: String) {
-    let mut leases = state.leases.lock();
-    leases.retain(|_, l| {
+    state.queries.lock().leases.retain(|_, l| {
         if l.owner == owner {
             l.hold = false;
         }
@@ -1106,34 +1270,46 @@ pub fn end_batch(state: State<'_, AppState>, owner: String) {
 /// 标签关闭：放开它的占用。还在事务里（或改了会话状态）的连接直接丢掉，服务端会回滚未提交的事务
 #[tauri::command]
 pub fn release_owner(state: State<'_, AppState>, owner: String) {
-    let mut leases = state.leases.lock();
-    let keys: Vec<String> = leases.iter().filter(|(_, l)| l.owner == owner).map(|(k, _)| k.clone()).collect();
-    for k in keys {
-        if let Some(l) = leases.remove(&k)
-            && l.state.busy()
-        {
-            state.evict(&k, &l.session);
-        }
+    let mut queries = state.queries.lock();
+    if queries.owners.running.contains_key(&owner) {
+        queries.owners.closed.insert(owner.clone());
     }
+    queries.tx_lost.retain(|(tab, _)| *tab != owner);
+    let mut sessions = state.sessions.lock();
+    queries.leases.retain(|key, lease| {
+        if lease.owner != owner {
+            return true;
+        }
+        if lease.state.busy() {
+            evict_session(&mut sessions, key, &lease.session);
+        }
+        false
+    });
 }
 
 /// 界面重新加载：之前标签的占用都作废，同样丢掉还在事务里的连接
 #[tauri::command]
 pub fn reset_leases(state: State<'_, AppState>) {
-    let mut leases = state.leases.lock();
-    for (k, l) in leases.drain() {
-        if l.state.busy() {
-            state.evict(&k, &l.session);
+    let mut queries = state.queries.lock();
+    queries.owners.epoch += 1;
+    queries.owners.closed.clear();
+    queries.tx_lost.clear();
+    let mut sessions = state.sessions.lock();
+    for (key, lease) in queries.leases.drain() {
+        if lease.state.busy() {
+            evict_session(&mut sessions, &key, &lease.session);
         }
     }
 }
 
 #[tauri::command]
-pub async fn cancel_query(state: State<'_, AppState>, conn_id: String, database: Option<String>) -> AppResult<()> {
+pub async fn cancel_query(state: State<'_, AppState>, conn_id: String, database: Option<String>, tag: Option<String>) -> AppResult<()> {
     let cfg = state.configs.get(&conn_id)?;
     let db = AppState::resolve_db(&cfg, database.as_deref());
-    if let Some(s) = state.live(&session_key(&conn_id, &db, Purpose::Query)) {
-        s.cancel().await?;
+    let key = session_key(&conn_id, &db, Purpose::Query);
+    let session = state.queries.lock().request_cancel(&key, tag.as_deref());
+    if let Some(session) = session {
+        session.cancel().await?;
     }
     Ok(())
 }
@@ -1171,6 +1347,21 @@ pub async fn list_schemas(
     match &*s {
         Session::Pg(s) => pg_meta::list_schemas(&s.client).await,
         Session::My(s) => mysql::list_schemas(s).await,
+        Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
+    }
+}
+
+/// 编辑器补全：这个库里所有表的列名
+#[tauri::command]
+pub async fn completion_schema(
+    state: State<'_, AppState>,
+    conn_id: String,
+    database: Option<String>,
+) -> AppResult<Vec<pg_meta::CompletionTable>> {
+    let (s, _) = state.session(&conn_id, database.as_deref(), Purpose::Meta).await?;
+    match &*s {
+        Session::Pg(s) => pg_meta::completion_schema(&s.client).await,
+        Session::My(s) => mysql::completion_schema(s).await,
         Session::Redis(_) | Session::Mongo(_) => Err(AppError::Invalid(Reason::WrongEngine)),
     }
 }
@@ -1221,6 +1412,7 @@ pub async fn browse_table(
     database: Option<String>,
     request: pg_meta::BrowseRequest,
     on_event: Channel<QueryEvent>,
+    tag: Option<String>,
 ) -> AppResult<BrowseResult> {
     let (s, _) = state.session(&conn_id, database.as_deref(), Purpose::Query).await?;
     let sql = match &*s {
@@ -1228,7 +1420,7 @@ pub async fn browse_table(
         Session::My(s) => mysql::browse_sql(&request, s.backslash_escapes()),
         Session::Redis(_) | Session::Mongo(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
     };
-    let summary = run_on(&state, &conn_id, database.as_deref(), &sql, &on_event, None, None).await?;
+    let summary = run_on(&state, &conn_id, database.as_deref(), None, &sql, &on_event, None, None, tag.as_deref()).await?;
     Ok(BrowseResult { summary, sql })
 }
 
@@ -1730,6 +1922,16 @@ pub fn clipboard_write(text: String) -> AppResult<()> {
     set_clipboard(text)
 }
 
+/// 表格里粘贴用：剪贴板里的文字（没有文字时为空）
+#[tauri::command]
+pub fn clipboard_read() -> AppResult<String> {
+    match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        Ok(s) => Ok(s),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(e) => Err(AppError::Io(e.to_string())),
+    }
+}
+
 /// 导出到文件（path），或复制到剪贴板（path 为 None）。取消或失败时删除写了一半的文件。
 #[tauri::command]
 pub async fn export_run(
@@ -2069,6 +2271,75 @@ mod vault_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+
+    #[test]
+    fn reporting_lost_transaction_preserves_another_tabs_lease() {
+        let mut queries = QueryState::default();
+        let session = Arc::new(1);
+        let mut sessions = HashMap::from([("db".to_string(), SessionEntry { session: session.clone(), used: Instant::now() })]);
+        let transaction = TxState { in_tx: true, ..TxState::default() };
+        assert_eq!(queries.admit(&sessions, "db", &session, Some("first"), None, false).unwrap(), Some(TxState::default()));
+        queries.finish(&mut sessions, "db", Some((transaction, false)), false);
+
+        let replacement = Arc::new(2);
+        sessions.insert("db".into(), SessionEntry { session: replacement.clone(), used: Instant::now() });
+        assert_eq!(queries.admit(&sessions, "db", &replacement, Some("second"), None, false).unwrap(), Some(TxState::default()));
+        queries.finish(&mut sessions, "db", Some((transaction, false)), false);
+
+        assert!(matches!(
+            queries.admit(&sessions, "db", &replacement, Some("first"), None, false),
+            Err(AppError::Invalid(Reason::TransactionLost))
+        ));
+        assert!(matches!(
+            queries.admit(&sessions, "db", &replacement, Some("third"), None, false),
+            Err(AppError::Invalid(Reason::SessionBusy))
+        ));
+        assert_eq!(queries.admit(&sessions, "db", &replacement, Some("second"), None, false).unwrap(), Some(transaction));
+    }
+
+    #[test]
+    fn cancellation_keeps_the_original_session_and_prevents_its_reuse() {
+        let mut queries = QueryState::default();
+        let old = Arc::new(1);
+        let mut sessions = HashMap::from([("db".to_string(), SessionEntry { session: old.clone(), used: Instant::now() })]);
+        queries.admit(&sessions, "db", &old, Some("first"), None, false).unwrap().unwrap();
+        assert!(queries.request_cancel("db", Some("second")).is_none());
+        let cancel_target = queries.request_cancel("db", Some("first")).unwrap();
+        assert!(Arc::ptr_eq(&cancel_target, &old));
+        assert!(matches!(
+            queries.admit(&sessions, "db", &old, Some("second"), None, false),
+            Err(AppError::Invalid(Reason::QueryRunning))
+        ));
+
+        let transaction = TxState { in_tx: true, ..TxState::default() };
+        queries.finish(&mut sessions, "db", Some((transaction, false)), false);
+        assert!(queries.request_cancel("db", Some("first")).is_none());
+        let replacement = Arc::new(2);
+        sessions.insert("db".into(), SessionEntry { session: replacement.clone(), used: Instant::now() });
+        assert_eq!(queries.admit(&sessions, "db", &old, Some("second"), None, false).unwrap(), None);
+        assert!(matches!(
+            queries.admit(&sessions, "db", &replacement, Some("first"), None, false),
+            Err(AppError::Invalid(Reason::TransactionLost))
+        ));
+        assert_eq!(queries.admit(&sessions, "db", &replacement, Some("second"), None, false).unwrap(), Some(TxState::default()));
+        assert!(Arc::ptr_eq(&cancel_target, &old));
+    }
+
+    #[test]
+    fn notices_tabs_closed_mid_run() {
+        let mut o = Owners::default();
+        *o.running.entry("t1".into()).or_default() += 1;
+        *o.running.entry("t2".into()).or_default() += 1;
+        // t1 执行中被关掉
+        o.closed.insert("t1".into());
+        assert!(o.finish("t1", 0));
+        assert!(!o.finish("t2", 0));
+        assert!(o.running.is_empty() && o.closed.is_empty());
+        // 界面重新加载后，之前开始的语句也算作废
+        *o.running.entry("t3".into()).or_default() += 1;
+        o.epoch += 1;
+        assert!(o.finish("t3", 0));
+    }
 
     #[test]
     fn tracks_transactions() {

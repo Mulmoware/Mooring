@@ -83,7 +83,7 @@ export function useTheme(): ThemeName {
 /** canvas 无法直接用 CSS 变量，主题切换后读取一次实际颜色。 */
 export type Palette = Record<
   | "bg" | "side" | "surf" | "bd" | "tx" | "mu" | "sel" | "line" | "ac" | "nu" | "kw" | "st" | "nul" | "zebra" | "gutter"
-  | "warn" | "prod" | "mod" | "del" | "add" | "hit" | "hitCur" | "hitFg",
+  | "warn" | "prod" | "mod" | "del" | "add" | "hit" | "hitCur" | "hitFg" | "onAc",
   string
 >;
 
@@ -94,7 +94,7 @@ export function readPalette(): Palette {
     bg: v("bg"), side: v("side"), surf: v("surf"), bd: v("bd"), tx: v("tx"), mu: v("mu"), sel: v("sel"),
     line: v("line"), ac: v("ac"), nu: v("nu"), kw: v("kw"), st: v("st"), nul: v("nul"), zebra: v("zebra"),
     gutter: v("gutter"), warn: v("warn"), prod: v("prod"), mod: v("mod"), del: v("del"), add: v("add"),
-    hit: v("hit"), hitCur: v("hit-cur"), hitFg: v("hit-fg"),
+    hit: v("hit"), hitCur: v("hit-cur"), hitFg: v("hit-fg"), onAc: v("on-ac"),
   };
 }
 

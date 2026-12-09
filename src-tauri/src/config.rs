@@ -321,6 +321,37 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// 分组改名：分组列表、组里的连接、关联保险库的目标分组一起改。新名字已存在时拒绝（不悄悄合并）
+    pub fn rename_group(&self, from: &str, to: &str) -> AppResult<()> {
+        let to = to.trim();
+        if to.is_empty() {
+            return Err(AppError::Invalid(Reason::GroupNameRequired));
+        }
+        let all = self.groups();
+        if !all.iter().any(|g| g == from) {
+            return Err(AppError::Invalid(Reason::GroupNotFound));
+        }
+        if from == to {
+            return Ok(());
+        }
+        if all.iter().any(|g| g == to) {
+            return Err(AppError::Invalid(Reason::GroupExists));
+        }
+        self.update_connections(|items| {
+            for c in items.iter_mut().filter(|c| c.group == from) {
+                c.group = to.to_string();
+            }
+        })?;
+        self.update_vaults(|vaults| {
+            for v in vaults.iter_mut().filter(|v| v.group == from) {
+                v.group = to.to_string();
+            }
+        })?;
+        let all: Vec<String> = all.into_iter().map(|g| if g == from { to.to_string() } else { g }).collect();
+        *self.groups.lock() = all.clone();
+        write_json(&self.groups_path, &all)
+    }
+
     pub fn linked_vaults(&self) -> Vec<crate::onepass::LinkedVault> {
         self.vaults.lock().clone()
     }
@@ -393,6 +424,21 @@ mod tests {
             confirm_writes: None,
             op: None,
         }
+    }
+
+    #[test]
+    fn renames_groups_with_their_connections() {
+        let dir = std::env::temp_dir().join(format!("mooring-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::load(dir.clone()).unwrap();
+        store.upsert(conn("a", "Old")).unwrap();
+        store.add_group("Other").unwrap();
+        assert!(store.rename_group("Old", "Other").is_err());
+        store.rename_group("Old", "New").unwrap();
+        assert_eq!(store.get("a").unwrap().group, "New");
+        assert!(store.groups().contains(&"New".to_string()));
+        assert!(!store.groups().contains(&"Old".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

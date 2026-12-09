@@ -330,7 +330,8 @@ function openEntry(e: HistoryEntry) {
     prefillRedisConsole(conn.id, e.sql);
     actions.openQueryTab(conn.id);
   } else {
-    actions.openSqlTab(conn.id, e.sql);
+    // 在当时执行的库里打开（MySQL 的库名在 SQL 里写明，用连接的默认库）
+    actions.openSqlTab(conn.id, e.sql, conn.engine === "postgres" && e.database ? e.database : null);
   }
 }
 

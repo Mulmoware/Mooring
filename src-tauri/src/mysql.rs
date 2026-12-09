@@ -32,6 +32,8 @@ pub struct Session {
     backslash_escapes: bool,
     pub server_version: String,
     pub config: ConnectionConfig,
+    /// 执行过 USE：当前库可能不是这条会话对应的库了，下次执行前切回来
+    db_moved: AtomicBool,
 }
 
 impl From<mysql_async::Error> for AppError {
@@ -113,6 +115,7 @@ pub async fn connect(cfg: &ConnectionConfig, password: Option<&str>) -> AppResul
         backslash_escapes: !sql_mode.unwrap_or_default().contains("NO_BACKSLASH_ESCAPES"),
         server_version: version.unwrap_or_default(),
         config: cfg.clone(),
+        db_moved: AtomicBool::new(false),
     })
 }
 
@@ -144,6 +147,25 @@ impl Session {
         c.query_drop(format!("KILL QUERY {}", self.thread_id)).await?;
         let _ = c.disconnect().await;
         Ok(())
+    }
+
+    /// 会话按库区分（多个标签共用）：执行过 USE 的话先切回这条会话对应的库
+    pub async fn restore_db(&self) -> AppResult<()> {
+        if !self.db_moved.load(Ordering::Relaxed) || self.config.database.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.conn.lock().await;
+        let r = c.query_drop(format!("USE {}", quote_ident(&self.config.database))).await;
+        self.track(r)?;
+        self.db_moved.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 执行的语句里有 USE：记下来，下次执行前切回
+    pub fn note_sql(&self, sql: &str) {
+        if crate::commands::leading_words(sql, 1).first().is_some_and(|w| w == "USE") {
+            self.db_moved.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn backslash_escapes(&self) -> bool {
@@ -628,6 +650,19 @@ pub async fn list_schemas(s_: &Session) -> AppResult<Vec<SchemaInfo>> {
         .collect();
     out.sort_by_key(|x| SYSTEM_SCHEMAS.contains(&x.name.as_str()));
     Ok(out)
+}
+
+/// 编辑器补全用：各个库（系统库除外）的表和列
+pub async fn completion_schema(s_: &Session) -> AppResult<Vec<crate::pg_meta::CompletionTable>> {
+    let rows = s_
+        .rows(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA NOT IN ('mysql', 'sys', 'performance_schema', 'information_schema') \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION LIMIT ?",
+            vec![crate::pg_meta::COMPLETION_LIMIT.into()],
+        )
+        .await?;
+    Ok(crate::pg_meta::group_columns(rows.iter().map(|r| (s(r, 0), s(r, 1), s(r, 2)))))
 }
 
 pub async fn list_tables(s_: &Session, schema: &str) -> AppResult<Vec<TableInfo>> {

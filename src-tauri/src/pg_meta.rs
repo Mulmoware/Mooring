@@ -64,6 +64,46 @@ pub async fn list_schemas(c: &Client) -> AppResult<Vec<SchemaInfo>> {
     Ok(rows.iter().map(|r| SchemaInfo { name: r.get(0), tables: r.get(1) }).collect())
 }
 
+/// 编辑器补全用：一个库里所有表（和视图）的列名
+#[derive(Debug, Clone, Serialize)]
+pub struct CompletionTable {
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<String>,
+}
+
+/// 补全最多取这么多列，再大的库只补前面的
+pub const COMPLETION_LIMIT: i64 = 100_000;
+
+/// 按 (schema, 表, 列) 排好序的行合成每张表一条
+pub fn group_columns(rows: impl IntoIterator<Item = (String, String, String)>) -> Vec<CompletionTable> {
+    let mut out: Vec<CompletionTable> = Vec::new();
+    for (schema, name, col) in rows {
+        match out.last_mut() {
+            Some(t) if t.schema == schema && t.name == name => t.columns.push(col),
+            _ => out.push(CompletionTable { schema, name, columns: vec![col] }),
+        }
+    }
+    out
+}
+
+pub async fn completion_schema(c: &Client) -> AppResult<Vec<CompletionTable>> {
+    let rows = c
+        .query(
+            "SELECT n.nspname::text, c.relname::text, a.attname::text
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+              WHERE c.relkind IN ('r','p','v','m','f') AND NOT c.relispartition
+                AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
+              ORDER BY n.nspname, c.relname, a.attnum
+              LIMIT $1",
+            &[&COMPLETION_LIMIT],
+        )
+        .await?;
+    Ok(group_columns(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2)))))
+}
+
 pub async fn list_tables(c: &Client, schema: &str) -> AppResult<Vec<TableInfo>> {
     let rows = c
         .query(
@@ -734,6 +774,16 @@ pub fn count_sql(schema: &str, table: &str, filters: &[Filter]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_completion_columns() {
+        let rows = [("public", "a", "id"), ("public", "a", "x"), ("public", "b", "id"), ("s2", "a", "y")]
+            .map(|(s, t, c)| (s.to_string(), t.to_string(), c.to_string()));
+        let g = group_columns(rows);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0].columns, vec!["id", "x"]);
+        assert_eq!((g[2].schema.as_str(), g[2].name.as_str()), ("s2", "a"));
+    }
 
     #[test]
     fn quoting_and_browse_sql() {

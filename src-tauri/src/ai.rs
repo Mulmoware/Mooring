@@ -198,6 +198,12 @@ struct Data {
     /// AI 的查询记进查询历史（审计用，和通用设置里的历史开关分开）；默认开
     #[serde(default = "yes")]
     record_history: bool,
+    /// 允许 AI 列出 1Password 保险库、发起导入（导入仍要用户在界面上确认）；默认关
+    #[serde(default)]
+    onepassword: bool,
+    /// 允许 AI 整理侧边栏分组（移动连接、改分组名）；默认关
+    #[serde(default)]
+    organize: bool,
     #[serde(default)]
     connections: HashMap<String, ConnPolicy>,
 }
@@ -208,7 +214,7 @@ fn yes() -> bool {
 
 impl Default for Data {
     fn default() -> Self {
-        Self { enabled: false, record_history: true, connections: HashMap::new() }
+        Self { enabled: false, record_history: true, onepassword: false, organize: false, connections: HashMap::new() }
     }
 }
 
@@ -261,6 +267,22 @@ impl AiStore {
 
     pub fn set_record_history(&self, on: bool) -> AppResult<()> {
         self.update(|d| d.record_history = on)
+    }
+
+    pub fn onepassword(&self) -> bool {
+        self.data.lock().onepassword
+    }
+
+    pub fn set_onepassword(&self, on: bool) -> AppResult<()> {
+        self.update(|d| d.onepassword = on)
+    }
+
+    pub fn organize(&self) -> bool {
+        self.data.lock().organize
+    }
+
+    pub fn set_organize(&self, on: bool) -> AppResult<()> {
+        self.update(|d| d.organize = on)
     }
 
     pub fn policy(&self, id: &str) -> ConnPolicy {

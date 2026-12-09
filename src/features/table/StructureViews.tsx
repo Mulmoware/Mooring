@@ -307,7 +307,7 @@ export function cleanDdlText(st: TableStructure, engine: Engine): string {
     .join("\n");
 }
 
-export function DdlView({ st, connId }: { st: TableStructure; connId: string }) {
+export function DdlView({ st, connId, database }: { st: TableStructure; connId: string; database: string | null }) {
   const t = useT();
   const engine = engineOf(connId);
   const rules = RULES[engine] ?? [];
@@ -358,7 +358,7 @@ export function DdlView({ st, connId }: { st: TableStructure; connId: string }) 
         </div>
         <div className="flex-1" />
         <CopyButton className={BTN} text={text} label={t("ddl.copy")} />
-        <button type="button" className={BTN} onClick={() => actions.openSqlTab(connId, text)}>
+        <button type="button" className={BTN} onClick={() => actions.openSqlTab(connId, text, database)}>
           {t("ddl.openInQuery")}
         </button>
         <button type="button" className={BTN} onClick={() => void exportSql()}>

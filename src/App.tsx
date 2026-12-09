@@ -9,6 +9,7 @@ import { NewConnectionDialog } from "@/features/connections/NewConnectionDialog"
 import { SettingsDialog } from "@/features/settings/SettingsDialog";
 import { ExportDialog } from "@/features/export/ExportDialog";
 import { ConfirmWriteDialog } from "@/features/confirm/ConfirmWriteDialog";
+import { AiGroupToast, AiImportDialog } from "@/features/connections/AiRequests";
 import { checkForUpdate, startAutoCheck } from "@/features/update/update";
 import { actions, getState } from "@/store";
 import { getGeneral } from "@/settings/general";
@@ -78,6 +79,8 @@ export default function App() {
       <NewConnectionDialog />
       <SettingsDialog />
       <ExportDialog />
+      <AiImportDialog />
+      <AiGroupToast />
       <ConfirmWriteDialog />
     </div>
   );

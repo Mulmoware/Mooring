@@ -39,6 +39,8 @@ pub enum Reason {
     QueryRunning,
     GroupNameRequired,
     GroupNotEmpty,
+    GroupNotFound,
+    GroupExists,
     /// 只读连接上执行了写语句（MySQL / Redis 在应用层拦截）
     ReadOnly,
     /// 这个操作不适用于该连接的数据库类型

@@ -3,6 +3,8 @@ import { useT } from "@/i18n";
 import { ENV_COLOR } from "@/lib/env";
 import { cn } from "@/lib/utils";
 import { SqlEditor, forgetEditorState, type EditorHandle, type RunMark, type RunMarkStatus } from "@/features/editor/SqlEditor";
+import { ContextPicker } from "@/features/editor/ContextPicker";
+import { useCompletion } from "@/features/editor/completion";
 import { ResultPanel, errorLocation } from "@/features/results/ResultPanel";
 import { TablePane } from "@/features/table/TablePane";
 import { RedisPane } from "@/features/redis/RedisPane";
@@ -165,6 +167,7 @@ function QueryPane({ tab }: { tab: Tab }) {
   const running = tab.run.kind === "running";
   const editorRef = useRef<EditorHandle | null>(null);
   const [editorH, setEditorH] = useState(220);
+  const completion = useCompletion(tab, conn);
 
   const runFromToolbar = () => {
     const view = editorRef.current?.view;
@@ -182,7 +185,7 @@ function QueryPane({ tab }: { tab: Tab }) {
     if (r?.kind !== "error" || r.error.kind !== "db" || !r.error.position) return null;
     const loc = errorLocation(r.sql, r.error.position);
     // key：这条语句的执行标记；运行期间改了文本时，编辑器按标记移动的距离平移报错位置
-    return { from: loc.from + r.offset, to: loc.to + r.offset, key: `${tab.runSeq ?? 0}:${i}` };
+    return { from: loc.from + r.offset, to: loc.to + r.offset, key: `${tab.runSeq ?? 0}:${i}`, stmt: { from: r.offset, text: r.sql } };
   }, [tab.run, tab.batch, tab.runSeq]);
 
   // 编辑器左侧的执行结果标记：每条执行过的语句在开头那一行标 ✓ / ✕
@@ -229,7 +232,9 @@ function QueryPane({ tab }: { tab: Tab }) {
 
   return (
     <main className="flex min-w-0 flex-1 flex-col">
-      <div className="flex h-[46px] shrink-0 items-center gap-2 bg-surf px-3.5">
+      <div className="relative z-[6] flex h-[46px] shrink-0 items-center gap-2 bg-surf px-3.5">
+        <ContextPicker tab={tab} />
+        <span className="mx-0.5 h-5 w-px bg-bd" />
         {running ? (
           <button
             type="button"
@@ -271,6 +276,7 @@ function QueryPane({ tab }: { tab: Tab }) {
           onCancel={() => void actions.cancel(tab.id)}
           errorRange={errorRange}
           runMarks={runMarks}
+          completion={completion}
         />
       </div>
       <div
