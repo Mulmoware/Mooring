@@ -137,6 +137,8 @@ interface Props {
   /** 有这个时显示行号列：点行号选行、点左上角全选、点列名选整列 */
   pick?: GridPick;
   onPick?: (p: GridPick) => void;
+  /** ⌘C 复制了选中的整行 / 整列之后（给外面提示用） */
+  onPickCopied?: (rows: number, cols: number) => void;
   /** 隐藏的列（列号） */
   hidden?: number[];
   /** 行号从几开始数（翻页时接着上一页） */
@@ -198,6 +200,7 @@ export function CanvasGrid({
   find,
   pick,
   onPick,
+  onPickCopied,
   hidden,
   rowBase = 0,
 }: Props) {
@@ -1175,6 +1178,19 @@ export function CanvasGrid({
     if (e.key === "Escape" && hasPick && !editing) {
       e.preventDefault();
       onPick?.({ rows: [], cols: [] });
+      return;
+    }
+    // ⌘C：复制选中的整行 / 整列，制表符分列（和复制一块格子一样，贴进表格软件正好一格一个值）；⇧⌘C 第一行带上列名
+    if (hasPick && !editing && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      const shown = (cs: number[]) => cs.filter((c) => !hiddenSet.has(c));
+      const b: CellBlock = pick!.rows.length
+        ? { rows: pick!.rows, cols: shown(columns.map((_, i) => i)) }
+        : { rows: liveRows(), cols: shown(pick!.cols) };
+      const head = e.shiftKey ? b.cols.map((c) => columns[c].name.replace(/[\t\r\n]/g, " ")).join("\t") + "\n" : "";
+      void blockText(b)
+        .then((text) => api.clipboardWrite(head + text))
+        .then(() => onPickCopied?.(b.rows.length, b.cols.length));
       return;
     }
     if (!sel) return;

@@ -563,6 +563,8 @@ export const zhHant: Dict = {
   "pick.setAllMany": "都設為…",
   "pick.hideMany": "隱藏這幾欄",
   "pick.copied.cols": "已複製 {n} 欄 × {rows} 列",
+  "pick.copyKey": "⌘C 複製",
+  "pick.copyKeyTip": "⌘C 複製為定位字元分隔的文字，可以直接貼進試算表；⇧⌘C 第一列帶上欄名",
   "edit.hint": "按或拖曳列號選列，⇧ 連選，⌘ 多選 · 按或拖曳欄名選欄 · 按一下儲存格編輯",
   "edit.fillHint": "按 Enter 把這個值填進選取的 {n} 格 · Esc 取消",
   "edit.filled": "已修改 {n} 格",

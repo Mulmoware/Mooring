@@ -1008,6 +1008,7 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
                 ]
               : []),
           ],
+          hint: { label: t("pick.copyKey"), tip: t("pick.copyKeyTip") },
           onClose: clearPick,
           closeLabel: t("pick.clear"),
         }
@@ -1033,6 +1034,7 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
               },
             },
           ],
+          hint: { label: t("pick.copyKey"), tip: t("pick.copyKeyTip") },
           onClose: clearPick,
           closeLabel: t("pick.clear"),
         };
@@ -1054,6 +1056,7 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
         find={gridFind}
         pick={pick}
         onPick={setPick}
+        onPickCopied={(rows, cols) => say(t("pick.copied.cols", { n: cols, rows }))}
         hidden={hiddenCols}
         rowBase={tt.page * tt.pageSize}
       />

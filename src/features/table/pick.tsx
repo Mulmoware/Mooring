@@ -71,6 +71,8 @@ export function colStats(vs: Cell[]) {
 export interface PickBarProps {
   title: string;
   sub: string;
+  /** 快捷键提示和它的说明 */
+  hint?: { label: string; tip: string };
   actions: { label: string; act: () => void; danger?: boolean }[];
   onClose: () => void;
   closeLabel: string;
@@ -80,11 +82,16 @@ const BAR =
   "absolute bottom-3.5 left-1/2 z-[15] flex -translate-x-1/2 items-center gap-1.5 rounded-xl border border-bd bg-menu whitespace-nowrap shadow-[0_12px_32px_var(--shadow)] backdrop-blur-[24px] backdrop-saturate-[1.3]";
 
 /** 选中整行 / 整列后，表格底部浮出的操作栏 */
-export function PickBar({ title, sub, actions: acts, onClose, closeLabel }: PickBarProps) {
+export function PickBar({ title, sub, hint, actions: acts, onClose, closeLabel }: PickBarProps) {
   return (
     <div role="toolbar" aria-label={title} className={cn(BAR, "py-1.5 pr-1.5 pl-3.5")}>
       <b className="font-semibold">{title}</b>
       {sub && <span className="mr-1.5 font-mono text-xs text-mu">{sub}</span>}
+      {hint && (
+        <span title={hint.tip} className="mr-1.5 cursor-help text-xs text-mu">
+          {hint.label}
+        </span>
+      )}
       {acts.map((a) => (
         <button
           key={a.label}

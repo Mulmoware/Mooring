@@ -101,6 +101,9 @@ mockIPC(
       }
       case "fetch_row":
         return results.get(args.resultId as string)?.[args.index as number] ?? [];
+      case "clipboard_write":
+        (window as unknown as { __clip?: string }).__clip = args.text as string;
+        return null;
       case "edit_apply":
         return { status: "ok" };
       case "edit_preview":
@@ -187,6 +190,16 @@ if (scene === "main") {
     window.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + 20, clientY: y(2) }));
     window.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + 20, clientY: y(3) }));
     up(r.left + 20, y(3));
+  }
+  if (params.get("copy")) {
+    // ⌘C（copy=1）或 ⇧⌘C（copy=head），把复制到的文字摆在左上角看
+    await sleep(200);
+    grid.dispatchEvent(new KeyboardEvent("keydown", { key: "c", metaKey: true, shiftKey: params.get("copy") === "head", bubbles: true }));
+    await sleep(300);
+    const pre = document.createElement("pre");
+    pre.textContent = (window as unknown as { __clip?: string }).__clip ?? "(nothing copied)";
+    pre.style.cssText = "position:fixed;left:8px;top:8px;z-index:99;background:#fff;color:#000;font:12px monospace;padding:6px;white-space:pre;tab-size:12";
+    document.body.append(pre);
   }
 } else if (scene === "pickrows" || scene === "pickcol") {
   // 表数据：点行号选中多行 / 点列名选中整列，底部浮出操作栏

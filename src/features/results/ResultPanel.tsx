@@ -318,6 +318,7 @@ function ResultGrid({ tab, sql, summary, t }: { tab: Tab; sql: string; summary: 
             { label: t("pick.copyJson"), act: () => void copyRows("json") },
             { label: t("pick.copyCsv"), act: () => void copyRows("csv") },
           ],
+          hint: { label: t("pick.copyKey"), tip: t("pick.copyKeyTip") },
           onClose: clear,
           closeLabel: t("pick.clear"),
         }
@@ -340,6 +341,7 @@ function ResultGrid({ tab, sql, summary, t }: { tab: Tab; sql: string; summary: 
               },
             },
           ],
+          hint: { label: t("pick.copyKey"), tip: t("pick.copyKeyTip") },
           onClose: clear,
           closeLabel: t("pick.clear"),
         };
@@ -354,6 +356,7 @@ function ResultGrid({ tab, sql, summary, t }: { tab: Tab; sql: string; summary: 
         onSelectRows={(r) => setSelectedRows(tab.id, resultId, r)}
         pick={pick}
         onPick={setPick}
+        onPickCopied={(rows, cols) => say(t("pick.copied.cols", { n: cols, rows }))}
         hidden={hidden}
       />
       {picked ? (

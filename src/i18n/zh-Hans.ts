@@ -561,6 +561,8 @@ export const zhHans = {
   "pick.setAllMany": "都设为…",
   "pick.hideMany": "隐藏这几列",
   "pick.copied.cols": "已复制 {n} 列 × {rows} 行",
+  "pick.copyKey": "⌘C 复制",
+  "pick.copyKeyTip": "⌘C 复制为制表符分隔的文字，可以直接贴进表格软件；⇧⌘C 第一行带上列名",
   "edit.hint": "点或拖动行号选行，⇧ 连选，⌘ 多选 · 点或拖动列名选列 · 单击格子编辑",
   "edit.fillHint": "回车把这个值填进选中的 {n} 格 · Esc 取消",
   "edit.filled": "已改 {n} 格",

@@ -562,6 +562,8 @@ export const en: Dict = {
   "pick.setAllMany": "Set all to…",
   "pick.hideMany": "Hide columns",
   "pick.copied.cols": "Copied {n} columns × {rows} rows",
+  "pick.copyKey": "⌘C to copy",
+  "pick.copyKeyTip": "⌘C copies tab-separated text that pastes straight into a spreadsheet; ⇧⌘C adds the column names as the first line",
   "edit.hint": "Click or drag row numbers to select rows (⇧ range, ⌘ toggle) · click or drag headers to select columns · click a cell to edit",
   "edit.fillHint": "Enter fills this value into the {n} selected cells · Esc cancels",
   "edit.filled": "Changed {n} cells",
