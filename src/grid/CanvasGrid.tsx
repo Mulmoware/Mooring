@@ -842,6 +842,8 @@ export function CanvasGrid({
     const d = dataRow(row);
     // 隐藏的列看不见，不能从键盘改它
     if (hiddenSet.has(col) || !edit?.canEdit(d, col)) return false;
+    // 当前格可能已经被滚出视野（选中后又滚动了）：先滚回来，编辑框才会落在看得见的位置
+    scrollIntoView({ row, col });
     // 已有行且没改过：表格里的值可能被截断，先取完整原值再编辑
     const needFull = d < rowCount && edit.value(d, col) === undefined;
     setEditing({ row, col, text: init ?? editText(valueAt(d, col)), touched: init !== undefined, ready: !needFull || init !== undefined });
@@ -869,7 +871,7 @@ export function CanvasGrid({
         for (const row of b.rows) for (const col of b.cols) entries.push({ row, col, value: ed.text });
         edit?.setMany(entries);
       }
-      scroller.current?.focus();
+      scroller.current?.focus({ preventScroll: true });
       return;
     }
     if (save && ed.touched) {
@@ -885,13 +887,14 @@ export function CanvasGrid({
       : { row: ed.row, col: ed.col };
     select(next);
     scrollIntoView(next);
-    scroller.current?.focus();
+    scroller.current?.focus({ preventScroll: true });
   };
 
   useEffect(() => {
     if (editing) {
       placeInput();
-      input.current?.focus();
+      // 不让浏览器为了露出编辑框去卷动外层容器（它本该固定不动，卷了画布就移出视野、只剩编辑框）
+      input.current?.focus({ preventScroll: true });
     }
     // 只在开始编辑时定位并聚焦
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -906,7 +909,7 @@ export function CanvasGrid({
     const next = { row: at, col: Math.max(0, sel?.col ?? 0) };
     setSel(next);
     scrollIntoView(next);
-    scroller.current?.focus();
+    scroller.current?.focus({ preventScroll: true });
     // 只响应 seq 变化
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revealSeq]);
@@ -1046,7 +1049,7 @@ export function CanvasGrid({
       };
       window.addEventListener("mousemove", move);
       window.addEventListener("mouseup", up);
-      scroller.current?.focus();
+      scroller.current?.focus({ preventScroll: true });
       return;
     }
     if (h.row < 0 && h.col >= 0 && onSort) {
@@ -1100,7 +1103,7 @@ export function CanvasGrid({
       };
       window.addEventListener("mousemove", move);
       window.addEventListener("mouseup", up);
-      scroller.current?.focus();
+      scroller.current?.focus({ preventScroll: true });
       e.preventDefault();
       return;
     }
@@ -1243,7 +1246,14 @@ export function CanvasGrid({
   };
 
   return (
-    <div className="relative h-full min-h-0 w-full overflow-hidden">
+    <div
+      className="relative h-full min-h-0 w-full overflow-hidden"
+      // 外层只是裁切用的，不该滚动；万一被浏览器卷动（聚焦、选中文字时），马上复位
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        if (el.scrollLeft || el.scrollTop) el.scrollLeft = el.scrollTop = 0;
+      }}
+    >
       <div
         ref={scroller}
         tabIndex={0}

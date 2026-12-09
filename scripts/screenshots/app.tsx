@@ -101,6 +101,10 @@ mockIPC(
       }
       case "fetch_row":
         return results.get(args.resultId as string)?.[args.index as number] ?? [];
+      case "edit_apply":
+        return { status: "ok" };
+      case "edit_preview":
+        return [{ sql: "UPDATE ..." }];
       case "history_list":
         return { total: 0, matched: 0, items: [] };
       case "op_status":
@@ -215,6 +219,46 @@ if (scene === "main") {
     await sleep(100);
   }
   if (params.get("only")) (await until(() => byText("[role=search] button", lang === "en" ? "Matching rows" : "只看匹配行"))).click();
+} else if (scene === "submit") {
+  // 改一格 → 提交 → 表格重新加载后再点一格打字（复现提交后表格空白）
+  actions.expand(metaKey("c-warehouse"));
+  await sleep(300);
+  actions.openTableTab("c-warehouse", "warehouse", "public", "customers", "data");
+  let grid = await until(() => document.querySelector<HTMLElement>("[role=grid]"));
+  await sleep(500);
+  let r = grid.getBoundingClientRect();
+  const at = (row: number) => ({ clientX: r.left + 44 + 90 + 150 + 40, clientY: r.top + 33 + row * 30 + 15, bubbles: true });
+  grid.dispatchEvent(new MouseEvent("mousedown", { ...at(1), button: 0 }));
+  window.dispatchEvent(new MouseEvent("mouseup", at(1)));
+  grid.focus();
+  grid.dispatchEvent(new KeyboardEvent("keydown", { key: "L", bubbles: true }));
+  const input = await until(() => document.querySelector<HTMLInputElement>("input[aria-label=city]"));
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await sleep(300);
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true }));
+  await sleep(800);
+  console.log("SUBMITTED", document.body.innerText.includes("customers"));
+  grid = await until(() => document.querySelector<HTMLElement>("[role=grid]"));
+  await sleep(300);
+  if (params.get("type")) {
+    r = grid.getBoundingClientRect();
+    const cx = Number(params.get("x") ?? 324);
+    const pt = { clientX: r.left + cx, clientY: r.top + 33 + 2 * 30 + 15, bubbles: true };
+    grid.dispatchEvent(new MouseEvent("mousedown", { ...pt, button: 0 }));
+    window.dispatchEvent(new MouseEvent("mouseup", pt));
+    grid.focus();
+    await sleep(200);
+    console.log("AFTERCLICK", grid.scrollLeft);
+    // 选中后把表格横向滚回最左边，选中的格子不在视野里
+    if (params.get("away")) {
+      grid.scrollLeft = 0;
+      await sleep(200);
+    }
+    grid.dispatchEvent(new KeyboardEvent("keydown", { key: "t", bubbles: true }));
+    await sleep(500);
+    const wrap = grid.parentElement!;
+    console.log("SCROLL", grid.scrollLeft, grid.scrollWidth, grid.clientWidth, "WRAP", wrap.scrollLeft, wrap.scrollTop);
+  }
 } else if (scene === "multi") {
   // 表数据编辑：拖动选中多格，输入一个值填进去
   actions.expand(metaKey("c-shop-stg"));
