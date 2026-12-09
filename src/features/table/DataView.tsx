@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { CanvasGrid, DEFAULT_VALUE, type GridEdit } from "@/grid/CanvasGrid";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CanvasGrid, DEFAULT_VALUE, type GridEdit, type GridFind } from "@/grid/CanvasGrid";
 import { useLocale, useT, type T } from "@/i18n";
 import { api, toAppError } from "@/lib/api";
 import { formatInt, qualifiedName } from "@/lib/format";
@@ -13,10 +13,14 @@ import { CopyButton } from "./StructureViews";
 import { setSelectedRows } from "@/features/export/model";
 import { buildEdit, clearPending, editInfo, isDirty, newRowValues, updatePending, usePending, type Pending } from "./edits";
 import { CellMenu, EditBar, SqlPreview, Toast, shownValue, summaryText, useToast, type Failure, type MenuItem } from "./EditParts";
+import { FindBar, modKey } from "./FindBar";
+import { compile, findAll, type FindOpts } from "./find";
 
-const OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "contains", "isnull", "notnull"];
+/** 筛选表单里能选的条件（anycontains 只由查找栏「在整张表里搜」生成） */
+type FormOp = Exclude<FilterOp, "anycontains">;
+const OPS: FormOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "contains", "isnull", "notnull"];
 const SYMBOL: Record<FilterOp, string> = {
-  eq: "=", ne: "<>", gt: ">", ge: ">=", lt: "<", le: "<=", contains: "", isnull: "IS NULL", notnull: "IS NOT NULL",
+  eq: "=", ne: "<>", gt: ">", ge: ">=", lt: "<", le: "<=", contains: "", isnull: "IS NULL", notnull: "IS NOT NULL", anycontains: "",
 };
 const PAGE_SIZES = [100, 500, 1000];
 const BTN = "h-7 shrink-0 rounded-[7px] border border-bd bg-transparent px-2.5 text-xs whitespace-nowrap text-tx hover:bg-sel/60";
@@ -25,6 +29,7 @@ const SELECT = "h-7 rounded-md border border-bd bg-surf px-1.5 text-xs text-tx o
 const needsValue = (op: FilterOp) => op !== "isnull" && op !== "notnull";
 
 function chipLabel(f: Filter, t: T) {
+  if (f.op === "anycontains") return t("filter.chip.any", { v: `'${f.value}'` });
   if (f.op === "contains") return t("filter.chip.contains", { col: f.column, v: `'${f.value}'` });
   if (!needsValue(f.op)) return `${f.column} ${SYMBOL[f.op]}`;
   return `${f.column} ${SYMBOL[f.op]} '${f.value}'`;
@@ -39,7 +44,7 @@ function whereOf(sql: string) {
 function FilterForm({ columns, onAdd, onCancel }: { columns: string[]; onAdd: (f: Filter) => void; onCancel: () => void }) {
   const t = useT();
   const [column, setColumn] = useState(columns[0] ?? "");
-  const [op, setOp] = useState<FilterOp>("eq");
+  const [op, setOp] = useState<FormOp>("eq");
   const [value, setValue] = useState("");
   const submit = () => {
     if (!column) return;
@@ -61,7 +66,7 @@ function FilterForm({ columns, onAdd, onCancel }: { columns: string[]; onAdd: (f
           </option>
         ))}
       </select>
-      <select aria-label={t("filter.op")} value={op} onChange={(e) => setOp(e.target.value as FilterOp)} className={SELECT}>
+      <select aria-label={t("filter.op")} value={op} onChange={(e) => setOp(e.target.value as FormOp)} className={SELECT}>
         {OPS.map((o) => (
           <option key={o} value={o}>
             {SYMBOL[o] && needsValue(o) ? `${SYMBOL[o]}  ` : ""}
@@ -95,6 +100,7 @@ function FilterBar({
   locked,
   hint,
   onAddRow,
+  onFind,
 }: {
   tab: Tab;
   tt: TableTab;
@@ -102,6 +108,7 @@ function FilterBar({
   locked: boolean;
   hint: boolean;
   onAddRow?: () => void;
+  onFind?: () => void;
 }) {
   const t = useT();
   const [adding, setAdding] = useState(false);
@@ -154,6 +161,11 @@ function FilterBar({
       <span className="max-w-[460px] truncate font-mono text-xs text-mu" title={where ?? undefined}>
         {where ?? t("filter.none")}
       </span>
+      {onFind && (
+        <button type="button" onClick={onFind} title={t("find.openTip")} className={BTN}>
+          {t("find.open")} <span className="font-mono text-mu">{modKey("F")}</span>
+        </button>
+      )}
       <button
         type="button"
         disabled={!tt.sql}
@@ -394,6 +406,7 @@ async function previewIfNeeded(conn: Parameters<typeof needsWriteConfirm>[0], fn
 
 export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStructure | null }) {
   const t = useT();
+  const locale = useLocale();
   const run = tab.run;
   const readOnly = useStore((s) => !!s.conns.find((c) => c.id === tab.connId)?.readOnly);
   const info = editInfo(readOnly, st);
@@ -409,11 +422,116 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
   const [previewError, setPreviewError] = useState<AppError | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
 
   const columnNames = st?.columns.map((c) => c.name) ?? (run.kind === "done" ? run.summary.columns.map((c) => c.name) : []);
   const columns = run.kind === "done" ? run.summary.columns : [];
   const rowCount = run.kind === "done" ? run.summary.rows : 0;
   const keyCols = info.editable ? info.key.map((k) => columns.findIndex((c) => c.name === k)).filter((i) => i >= 0) : [];
+  // ---- 查找（⌘F）：只在已加载的这一页里找，含未提交的修改和新增行 ----
+  const [findOpen, setFindOpen] = useState(false);
+  const [fo, setFo] = useState<FindOpts>({ q: "", cs: false, whole: false, rx: false, col: null });
+  const [onlyHit, setOnlyHit] = useState(false);
+  const [mi, setMi] = useState(0);
+  const [findSeq, setFindSeq] = useState(0);
+  const findInput = useRef<HTMLInputElement>(null);
+  // 表格里显示的值是截断过的，查找要用完整的值，打开查找时一次取完这一页
+  const [full, setFull] = useState<{ id: string; rows: Cell[][] } | null>(null);
+  const ready = !!resultId && full?.id === resultId;
+  useEffect(() => {
+    if (!findOpen || !resultId || ready) return;
+    let live = true;
+    api.fetchRows(resultId, 0, rowCount, 100_000).then(
+      (rows) => {
+        if (!live) return;
+        setFull({ id: resultId, rows });
+        setFindSeq((n) => n + 1);
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [findOpen, resultId, ready, rowCount]);
+  const { re, error: rxError } = useMemo(() => compile(fo), [fo]);
+  const added = pending.added.length;
+  const hits = useMemo(() => {
+    if (!findOpen || !re || !ready) return [];
+    const value = (r: number, c: number): Cell | undefined => {
+      if (r >= rowCount) return pending.added[r - rowCount]?.[c];
+      const e = pending.cells[r];
+      return e && c in e ? e[c] : full!.rows[r]?.[c];
+    };
+    return findAll(re, rowCount + added, columns.length, fo.col, value);
+    // pending.rev 变化即内容变化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findOpen, re, ready, full, pending.rev, rowCount, added, columns.length, fo.col]);
+  const cur = hits.length ? hits[Math.min(mi, hits.length - 1)] : null;
+  const findActive = findOpen && run.kind === "done";
+  const gridFind: GridFind | null = findActive && re ? { re, col: fo.col, current: cur, seq: findSeq } : null;
+  // 只看匹配行：有匹配的行，加上新增的行（正在填的行不该突然消失）
+  const shownRows = useMemo(() => {
+    if (!findActive || !onlyHit || !re || !ready) return null;
+    const set = new Set(hits.map((h) => h.row));
+    for (let i = 0; i < added; i++) set.add(rowCount + i);
+    return [...set].sort((a, b) => a - b);
+  }, [findActive, onlyHit, re, ready, hits, added, rowCount]);
+  const step = (d: number) => {
+    if (!hits.length) return;
+    setMi((m) => (Math.min(m, hits.length - 1) + d + hits.length) % hits.length);
+    setFindSeq((n) => n + 1);
+  };
+  const openFind = () => {
+    setFindOpen(true);
+    setFindSeq((n) => n + 1);
+    requestAnimationFrame(() => {
+      findInput.current?.focus();
+      findInput.current?.select();
+    });
+  };
+  const closeFind = () => {
+    setFindOpen(false);
+    root.current?.querySelector<HTMLElement>("[role=grid]")?.focus();
+  };
+  const loadedText = formatInt(rowCount + added, locale);
+  const findState = rxError ? "error" : fo.q && ready && !hits.length ? "none" : "ok";
+  const findHint = rxError
+    ? t("find.badRegex")
+    : fo.q && !ready
+      ? t("find.loading")
+      : findState === "none"
+        ? t("find.none", { n: loadedText })
+        : t("find.scopeHint", { n: loadedText });
+  const findCount = rxError || !fo.q ? "" : !ready ? "…" : hits.length ? `${Math.min(mi, hits.length - 1) + 1} / ${hits.length}` : "0 / 0";
+  const serverBlocked = fo.rx ? t("find.serverNoRegex") : dirty ? t("edit.locked") : !fo.q.trim() ? t("find.serverTip") : null;
+  const searchServer = () => {
+    if (serverBlocked) return;
+    const f: Filter =
+      fo.col !== null && columns[fo.col]
+        ? { column: columns[fo.col].name, op: "contains", value: fo.q }
+        : { column: "", op: "anycontains", value: fo.q, columns: columns.map((c) => c.name) };
+    setFindOpen(false);
+    void actions.browse(tab.id, { filters: [...tt.filters, f] });
+  };
+  // ⌘F 打开查找，⌘G / ⇧⌘G 下一个 / 上一个（Windows / Linux 上是 Ctrl）
+  const keys = useRef({ openFind, step, findActive });
+  keys.current = { openFind, step, findActive };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k === "f" && !e.shiftKey) {
+        e.preventDefault();
+        keys.current.openFind();
+      } else if (k === "g" && keys.current.findActive) {
+        e.preventDefault();
+        keys.current.step(e.shiftKey ? -1 : 1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const up = (fn: (p: Pending) => Omit<Pending, "rev" | "resultId">) => {
     setFailure(null);
     updatePending(tab.id, resultId, fn);
@@ -666,6 +784,8 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
         onSelectRows={(r) => setSelectedRows(tab.id, run.summary.resultId, r)}
         onCellMenu={(row, col, x, y, value) => setMenu({ row, col, x, y, value })}
         edit={gridEdit}
+        rows={shownRows}
+        find={gridFind}
       />
     );
   } else if (run.kind === "error") {
@@ -699,7 +819,7 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div ref={root} className="relative flex min-h-0 flex-1 flex-col">
       <FilterBar
         tab={tab}
         tt={tt}
@@ -707,9 +827,34 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
         locked={dirty}
         hint={info.editable && run.kind === "done"}
         onAddRow={info.editable && run.kind === "done" ? () => addRow() : undefined}
+        onFind={run.kind === "done" ? openFind : undefined}
       />
       <div className="flex min-h-0 flex-1">
-        <div className="flex min-w-0 flex-1 flex-col">{body}</div>
+        <div className="flex min-w-0 flex-1 flex-col">
+          {findActive && (
+            <FindBar
+              inputRef={findInput}
+              opts={fo}
+              onOpts={(patch) => {
+                setFo((o) => ({ ...o, ...patch }));
+                setMi(0);
+                setFindSeq((n) => n + 1);
+              }}
+              onlyHit={onlyHit}
+              onOnlyHit={setOnlyHit}
+              columns={columns.map((c) => c.name)}
+              count={findCount}
+              state={findState}
+              hint={findHint}
+              onPrev={() => step(-1)}
+              onNext={() => step(1)}
+              onClose={closeFind}
+              onServer={searchServer}
+              serverBlocked={serverBlocked}
+            />
+          )}
+          {body}
+        </div>
         {run.kind === "done" && tt.detailRow !== null && tt.detailRow < run.summary.rows && (
           <RowDetail
             tab={tab}

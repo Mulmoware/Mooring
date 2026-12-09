@@ -1051,6 +1051,7 @@ async fn run_on(
     if out.is_err() {
         state.results.remove(&id);
     }
+    let mut out = out;
     if let Some(owner) = owner {
         let mut st = prev;
         match &out {
@@ -1058,6 +1059,9 @@ async fn run_on(
             // PostgreSQL：事务已经出错，还在事务里（要 ROLLBACK）
             Err(AppError::Db(e)) if e.code == "25P02" => st.in_tx = true,
             Err(_) => {}
+        }
+        if let Ok(summary) = &mut out {
+            summary.in_tx = st.in_tx || st.manual;
         }
         let hold = out.is_ok() && step.is_some_and(|b| b.more);
         let mut leases = state.leases.lock();
@@ -1288,12 +1292,16 @@ pub fn fetch_rows(
     result_id: String,
     offset: usize,
     limit: usize,
+    // 表格里查找要用完整的值；不给时按表格显示截断
+    max_chars: Option<usize>,
 ) -> AppResult<Vec<Vec<Option<String>>>> {
     const MAX_CELL_CHARS: usize = 400;
-    Ok(state
-        .results
-        .get(&result_id)?
-        .slice(offset, limit.min(5000), MAX_CELL_CHARS))
+    const MAX_FULL_CHARS: usize = 100_000;
+    Ok(state.results.get(&result_id)?.slice(
+        offset,
+        limit.min(5000),
+        max_chars.unwrap_or(MAX_CELL_CHARS).min(MAX_FULL_CHARS),
+    ))
 }
 
 #[tauri::command]

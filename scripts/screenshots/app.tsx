@@ -52,6 +52,41 @@ mockIPC(
           returnsRows: true,
         };
       }
+      case "browse_table": {
+        // 表数据浏览：和查询结果用同一份演示数据
+        const onEvent = (args.onEvent as { onmessage: (e: QueryEvent) => void }).onmessage;
+        const resultId = `r${++seq}`;
+        results.set(resultId, D.RESULT_ROWS);
+        onEvent({ type: "started", resultId, columns: D.RESULT_COLUMNS });
+        const summary = {
+          resultId,
+          columns: D.RESULT_COLUMNS,
+          rows: D.RESULT_ROWS.length,
+          truncated: false,
+          elapsedMs: 12,
+          affected: null,
+          returnsRows: true,
+        };
+        return { summary, sql: 'SELECT * FROM "public"."customers" LIMIT 100' };
+      }
+      case "table_structure":
+        return {
+          schema: "public",
+          name: args.table,
+          kind: "table",
+          comment: null,
+          columns: D.RESULT_COLUMNS.map((c, i) => ({
+            name: c.name, typeName: c.typeName, notNull: i === 0, default: null, comment: null, pk: i === 0, fk: false, indexed: i === 0,
+          })),
+          indexes: [],
+          references: [],
+          referencedBy: [],
+          stats: {},
+          ddl: "",
+          ddlLines: [],
+        };
+      case "estimate_rows":
+        return 48210;
       case "fetch_rows": {
         const rows = results.get(args.resultId as string) ?? [];
         const offset = args.offset as number;
@@ -111,6 +146,23 @@ if (scene === "main") {
   actions.expand(metaKey("c-shop"));
   await sleep(300);
   await actions.run("tab-1", lang === "en" ? D.QUERY_EN : D.QUERY);
+} else if (scene === "find") {
+  // 表数据浏览里的查找栏（⌘F）
+  actions.expand(metaKey("c-shop"));
+  actions.openTableTab("c-shop", "shop", "public", "customers", "data");
+  await until(() => document.querySelector("[role=grid]"));
+  await sleep(300);
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true }));
+  const input = await until(() => document.querySelector<HTMLInputElement>('[role=search] input'));
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  setValue.call(input, params.get("q") ?? "chen");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await sleep(400);
+  for (let i = 0; i < Number(params.get("next") ?? 2); i++) {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true }));
+    await sleep(100);
+  }
+  if (params.get("only")) (await until(() => byText("[role=search] button", lang === "en" ? "Matching rows" : "只看匹配行"))).click();
 } else if (scene === "onepassword") {
   actions.openDialog();
   (await until(() => byText("button", "1Password"))).click();

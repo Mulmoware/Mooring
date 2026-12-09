@@ -138,6 +138,8 @@ pub struct QuerySummary {
     /// 非查询语句（UPDATE / INSERT …）的受影响行数
     pub affected: Option<u64>,
     pub returns_rows: bool,
+    /// 执行完后这个会话还在事务里（BEGIN 之后、MySQL autocommit = 0），修改要提交后才生效
+    pub in_tx: bool,
 }
 
 fn column_kind(ty: &tokio_postgres::types::Type) -> ColumnKind {
@@ -265,6 +267,7 @@ pub async fn run_query(
         elapsed_ms: started.elapsed().as_millis() as u64,
         affected: if returns_rows { None } else { affected },
         returns_rows,
+        in_tx: false,
     })
 }
 

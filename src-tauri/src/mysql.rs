@@ -453,6 +453,7 @@ pub async fn run_query(
         elapsed_ms: started.elapsed().as_millis() as u64,
         affected: if returns_rows { None } else { Some(affected) },
         returns_rows,
+        in_tx: false,
     })
 }
 
@@ -913,9 +914,21 @@ pub fn where_clause(filters: &[Filter], bs: bool) -> Option<String> {
                 "lt" => format!("{col} < {v}"),
                 "le" => format!("{col} <= {v}"),
                 // 用 ! 作转义符，避开反斜杠在不同 sql_mode 下的差异
-                "contains" => {
+                "contains" | "anycontains" => {
                     let esc = f.value.replace('!', "!!").replace('%', "!%").replace('_', "!_");
-                    format!("CAST({col} AS CHAR) LIKE {} ESCAPE '!'", quote_literal(&format!("%{esc}%"), bs))
+                    let pat = quote_literal(&format!("%{esc}%"), bs);
+                    if f.op == "contains" {
+                        format!("CAST({col} AS CHAR) LIKE {pat} ESCAPE '!'")
+                    } else if f.columns.is_empty() {
+                        return None;
+                    } else {
+                        let any: Vec<String> = f
+                            .columns
+                            .iter()
+                            .map(|c| format!("CAST({} AS CHAR) LIKE {pat} ESCAPE '!'", quote_ident(c)))
+                            .collect();
+                        format!("({})", any.join(" OR "))
+                    }
                 }
                 "isnull" => format!("{col} IS NULL"),
                 "notnull" => format!("{col} IS NOT NULL"),
@@ -998,7 +1011,7 @@ mod tests {
         let req = BrowseRequest {
             schema: "app".into(),
             table: "orders".into(),
-            filters: vec![Filter { column: "note".into(), op: "contains".into(), value: "50%_off!".into() }],
+            filters: vec![Filter { column: "note".into(), op: "contains".into(), value: "50%_off!".into(), ..Default::default() }],
             sort_column: Some("id".into()),
             sort_desc: true,
             limit: Some(100),
@@ -1007,6 +1020,11 @@ mod tests {
         assert_eq!(
             browse_sql(&req, true),
             "SELECT * FROM `app`.`orders` WHERE CAST(`note` AS CHAR) LIKE '%50!%!_off!!%' ESCAPE '!' ORDER BY `id` DESC LIMIT 100"
+        );
+        let any = Filter { op: "anycontains".into(), value: "x".into(), columns: vec!["a".into(), "b".into()], ..Default::default() };
+        assert_eq!(
+            where_clause(&[any], true).as_deref(),
+            Some("(CAST(`a` AS CHAR) LIKE '%x%' ESCAPE '!' OR CAST(`b` AS CHAR) LIKE '%x%' ESCAPE '!')")
         );
     }
 

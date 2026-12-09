@@ -43,6 +43,11 @@ function ClientSetup({ o }: { o: AiOverview }) {
     <section className="flex flex-col gap-2.5">
       <h2 className={H2}>{t("ai.setup")}</h2>
       {o.platform === "needsApp" && <span className="text-xs text-warn-text">{t("ai.platformNeedsApp")}</span>}
+      {o.commandWarning && (
+        <div className="rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn-text">
+          {t(o.commandWarning === "volume" ? "ai.pathVolume" : "ai.pathTranslocated")}
+        </div>
+      )}
       <div role="tablist" className="flex w-fit rounded-[9px] border border-bd bg-side p-[3px]">
         {(["claudeCode", "claudeDesktop", "cursor"] as Client[]).map((c) => (
           <button
@@ -57,7 +62,10 @@ function ClientSetup({ o }: { o: AiOverview }) {
           </button>
         ))}
       </div>
-      <span className="text-xs text-mu">{t(CLIENT_NOTE[client])}</span>
+      <span className="text-xs text-mu">
+        {t(CLIENT_NOTE[client])}
+        {t("ai.pathMoved")}
+      </span>
       <div className="flex items-start gap-2">
         <pre className="m-0 min-w-0 flex-1 overflow-x-auto rounded-lg border border-bd bg-bg px-3 py-2 font-mono text-[12px] leading-[1.6] whitespace-pre select-text">
           {text}

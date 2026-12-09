@@ -1483,8 +1483,22 @@ pub struct AiOverview {
     record_history: bool,
     /// AI 客户端要启动的程序
     command: String,
+    /// 这个路径靠不住时的原因：translocated（macOS 把没移进「应用程序」的 App 放在临时位置运行）、
+    /// volume（直接从 dmg 或外接磁盘运行，推出后就没了）
+    command_warning: Option<&'static str>,
     args: Vec<String>,
     connections: Vec<AiConnInfo>,
+}
+
+/// AI 客户端会一直用配置里的这个路径启动 Mooring：临时位置或会被推出的磁盘上的路径过后就失效
+fn command_warning(path: &str) -> Option<&'static str> {
+    if path.contains("/AppTranslocation/") {
+        Some("translocated")
+    } else if path.starts_with("/Volumes/") {
+        Some("volume")
+    } else {
+        None
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1522,7 +1536,16 @@ pub fn ai_overview(state: State<'_, AppState>) -> AiOverview {
     } else {
         "unsupported"
     };
-    AiOverview { enabled: state.ai.enabled(), platform, record_history: state.ai.record_history(), command, args: vec!["--mcp".into()], connections }
+    let command_warning = command_warning(&command);
+    AiOverview {
+        enabled: state.ai.enabled(),
+        platform,
+        record_history: state.ai.record_history(),
+        command,
+        command_warning,
+        args: vec!["--mcp".into()],
+        connections,
+    }
 }
 
 #[tauri::command]
@@ -1797,6 +1820,16 @@ mod tests {
             assert!(check(sql, Engine::Mysql, current).is_err(), "{sql}");
         }
         assert!(check("select * from information_schema.tables", Engine::Mysql, "shop").is_ok());
+    }
+
+    #[test]
+    fn warns_about_unstable_command_paths() {
+        assert_eq!(command_warning("/Applications/Mooring.app/Contents/MacOS/mooring"), None);
+        assert_eq!(
+            command_warning("/private/var/folders/x/T/AppTranslocation/ABC/d/Mooring.app/Contents/MacOS/mooring"),
+            Some("translocated")
+        );
+        assert_eq!(command_warning("/Volumes/Mooring/Mooring.app/Contents/MacOS/mooring"), Some("volume"));
     }
 
     #[test]

@@ -47,6 +47,10 @@
   --del: #f3ddd5;
   --add: #e0ead6;
   --bar: #f1e7cf;
+  /* 表格里查找：匹配的文字、当前那个匹配、当前匹配上的字色 */
+  --hit: #f6e3a6;
+  --hit-cur: #efb84f;
+  --hit-fg: #3b3631;
   --shadow: rgba(60, 50, 35, 0.16);
   --scroll: rgba(140, 128, 108, 0.35);
   color-scheme: light;
@@ -87,6 +91,9 @@
   --del: #47302a;
   --add: #33402b;
   --bar: #3a3527;
+  --hit: #5a4b27;
+  --hit-cur: #d8a64a;
+  --hit-fg: #22211e;
   --shadow: rgba(0, 0, 0, 0.45);
   --scroll: rgba(140, 128, 108, 0.35);
   color-scheme: dark;

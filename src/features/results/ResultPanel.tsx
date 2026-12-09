@@ -171,7 +171,7 @@ function RunBody({ run, sql, tab, conn, t, onRerun }: { run: ItemRun; sql: strin
           </b>
           <span className="text-mu">
             {t("result.elapsed", { ms: run.summary.elapsedMs })}
-            {conn?.readOnly ? "" : t("result.autocommit")}
+            {conn?.readOnly ? "" : run.summary.inTx ? t("result.inTx") : t("result.autocommit")}
           </span>
         </div>
       );

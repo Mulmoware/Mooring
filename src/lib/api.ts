@@ -136,8 +136,9 @@ export const api = {
   fetchRow: (resultId: string, index: number) => invoke<Cell[]>("fetch_row", { resultId, index }),
   /** 弹出保存对话框写文本文件；取消时返回 null */
   saveTextFile: (fileName: string, content: string) => invoke<string | null>("save_text_file", { fileName, content }),
-  fetchRows: (resultId: string, offset: number, limit: number) =>
-    invoke<Cell[][]>("fetch_rows", { resultId, offset, limit }),
+  /** maxChars：单元格最多取多少字符，不给时按表格显示截断（查找要用完整的值） */
+  fetchRows: (resultId: string, offset: number, limit: number, maxChars?: number) =>
+    invoke<Cell[][]>("fetch_rows", { resultId, offset, limit, maxChars: maxChars ?? null }),
   closeResult: (resultId: string) => invoke<void>("close_result", { resultId }),
   // Redis：db 为库号字符串，null 用连接里的默认库
   redisOverview: (connId: string) => invoke<RedisOverview>("redis_overview", { connId }),

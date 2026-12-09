@@ -638,14 +638,17 @@ fn index_line(def: &str) -> DdlLine {
 
 // ---------------- 表数据浏览 ----------------
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Filter {
     pub column: String,
-    /// eq ne gt ge lt le contains isnull notnull
+    /// eq ne gt ge lt le contains isnull notnull anycontains
     pub op: String,
     #[serde(default)]
     pub value: String,
+    /// anycontains：在这些列里任意一列包含 value
+    #[serde(default)]
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -678,9 +681,18 @@ pub fn where_clause(filters: &[Filter]) -> Option<String> {
                 "lt" => format!("{col} < {v}"),
                 "le" => format!("{col} <= {v}"),
                 // 包含：转成文本再做不区分大小写的匹配，% 和 _ 按字面处理
-                "contains" => {
+                "contains" | "anycontains" => {
                     let esc = f.value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-                    format!("{col}::text ILIKE {}", quote_literal(&format!("%{esc}%")))
+                    let pat = quote_literal(&format!("%{esc}%"));
+                    if f.op == "contains" {
+                        format!("{col}::text ILIKE {pat}")
+                    } else if f.columns.is_empty() {
+                        return None;
+                    } else {
+                        let any: Vec<String> =
+                            f.columns.iter().map(|c| format!("{}::text ILIKE {pat}", quote_ident(c))).collect();
+                        format!("({})", any.join(" OR "))
+                    }
                 }
                 "isnull" => format!("{col} IS NULL"),
                 "notnull" => format!("{col} IS NOT NULL"),
@@ -731,10 +743,10 @@ mod tests {
             schema: "public".into(),
             table: "orders".into(),
             filters: vec![
-                Filter { column: "status".into(), op: "eq".into(), value: "paid'; DROP TABLE x; --".into() },
-                Filter { column: "note".into(), op: "contains".into(), value: "50%_off".into() },
-                Filter { column: "meta".into(), op: "isnull".into(), value: String::new() },
-                Filter { column: "x".into(), op: "bogus".into(), value: String::new() },
+                Filter { column: "status".into(), op: "eq".into(), value: "paid'; DROP TABLE x; --".into(), ..Default::default() },
+                Filter { column: "note".into(), op: "contains".into(), value: "50%_off".into(), ..Default::default() },
+                Filter { column: "meta".into(), op: "isnull".into(), value: String::new(), ..Default::default() },
+                Filter { column: "x".into(), op: "bogus".into(), value: String::new(), ..Default::default() },
             ],
             sort_column: Some("created_at".into()),
             sort_desc: true,
@@ -745,6 +757,13 @@ mod tests {
             browse_sql(&req),
             r#"SELECT * FROM "public"."orders" WHERE "status" = 'paid''; DROP TABLE x; --' AND "note"::text ILIKE '%50\%\_off%' AND "meta" IS NULL ORDER BY "created_at" DESC LIMIT 100 OFFSET 200"#
         );
+        // 任意列包含：每列各转成文本比较，OR 起来；没给列时不加条件
+        let any = |columns: Vec<String>| Filter { op: "anycontains".into(), value: "a_b".into(), columns, ..Default::default() };
+        assert_eq!(
+            where_clause(&[any(vec!["id".into(), "no te".into()])]).as_deref(),
+            Some(r#"("id"::text ILIKE '%a\_b%' OR "no te"::text ILIKE '%a\_b%')"#)
+        );
+        assert_eq!(where_clause(&[any(vec![])]), None);
     }
 }
 

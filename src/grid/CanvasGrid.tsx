@@ -5,6 +5,7 @@ import { usePalette, type Palette } from "@/theme/theme";
 import { RowCache } from "./rowCache";
 import { ROW_PAD, monoFamily, useAppearance } from "@/settings/appearance";
 import { isImeKey } from "@/lib/utils";
+import { hitsIn, type Hit } from "@/features/table/find";
 
 // 尺寸与设计稿结果表一致：默认等宽 12.5px（代码字号 - 1），单元格上下 7px、左右 12px 内边距；
 // 字号、字体和行高（紧凑 / 标准 / 宽松）来自外观设置
@@ -49,6 +50,17 @@ export interface GridEdit {
   editAt?: { row: number; col: number; seq: number };
 }
 
+/** 表格里查找：标出匹配的文字，滚到当前那个匹配 */
+export interface GridFind {
+  re: RegExp;
+  /** 只在这一列找；null 为所有列 */
+  col: number | null;
+  /** 当前匹配（行号是数据行号） */
+  current: Hit | null;
+  /** 变化时滚到当前匹配 */
+  seq: number;
+}
+
 interface Props {
   resultId: string;
   columns: Column[];
@@ -63,8 +75,12 @@ interface Props {
   /** 右键单元格；value 是当前显示的值 */
   onCellMenu?: (row: number, col: number, x: number, y: number, value: Cell | undefined) => void;
   edit?: GridEdit;
+  /** 只显示这些数据行（升序，可含新增行）；不给时显示全部 */
+  rows?: number[] | null;
+  find?: GridFind | null;
 }
 
+/** 表格内部的行号都是显示出来的第几行；有 rows 时和数据行号不同，交给外面时要换算 */
 type Sel = { row: number; col: number } | null;
 /** ready：已拿到完整原值（之前输入框只读）；original：完整原值 */
 type Editing = { row: number; col: number; text: string; touched: boolean; ready: boolean; original?: Cell } | null;
@@ -105,7 +121,7 @@ function cellStyle(col: Column, v: Cell, p: Palette) {
   }
 }
 
-export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelectRow, onSelectRows, onCellMenu, edit }: Props) {
+export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelectRow, onSelectRows, onCellMenu, edit, rows: view = null, find }: Props) {
   const palette = usePalette();
   const locale = useLocale();
   const appearance = useAppearance();
@@ -116,7 +132,12 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
   const ROW_H = Math.round(fontPx * 1.28) + ROW_PAD[appearance.density] * 2;
   const HEAD_H = ROW_H + 2;
   const off = edit ? GUTTER : 0;
-  const total = rowCount + (edit?.added.length ?? 0);
+  const total = view ? view.length : rowCount + (edit?.added.length ?? 0);
+  /** 显示的第几行 → 数据行号 */
+  const dataRow = (r: number) => (view ? view[r] : r);
+  /** 数据行号 → 显示的第几行；没显示时为 -1 */
+  const viewRow = (d: number) => (view ? view.indexOf(d) : d);
+  const viewKey = view ? view.join(",") : "";
   const scroller = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -168,6 +189,18 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     setEditing(null);
     scroller.current?.scrollTo(0, 0);
   }, [resultId]);
+
+  // 显示的行变了：原来的行号对不上了，清掉选择
+  const firstView = useRef(true);
+  useEffect(() => {
+    if (firstView.current) {
+      firstView.current = false;
+      return;
+    }
+    setSel(null);
+    setAnchor(null);
+    setEditing(null);
+  }, [viewKey]);
 
   const measureCtx = useMemo(() => document.createElement("canvas").getContext("2d")!, []);
 
@@ -273,10 +306,12 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     while (c1 < columns.length && xs[c1] < sx + w) c1++;
     const rowW = Math.min(w, totalW - sx);
 
+    let curRing: { x: number; y: number; w: number } | null = null;
     for (let r = first; r < last; r++) {
       const y = HEAD_H + r * ROW_H - sy;
-      const isNew = r >= rowCount;
-      const isDel = !isNew && !!edit?.deleted(r);
+      const d = dataRow(r);
+      const isNew = d >= rowCount;
+      const isDel = !isNew && !!edit?.deleted(d);
       const selected = r >= lo && r <= hi;
       const bg = isDel ? palette.del : isNew ? palette.add : selected ? palette.sel : r % 2 ? palette.zebra : null;
       if (bg) {
@@ -293,7 +328,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
         ctx.fillStyle = palette.line;
         ctx.fillRect(0 - sx, y + ROW_H - 1, GUTTER, 1);
       }
-      const row = isNew ? edit!.added[r - rowCount] : cache.get(r, rowCount);
+      const row = isNew ? edit!.added[d - rowCount] : cache.get(d, rowCount);
       for (let c = c0; c < c1; c++) {
         const x = xs[c] - sx;
         const cw = widths[c];
@@ -302,7 +337,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
           ctx.fillRect(x + PAD, y + ROW_H / 2 - 3, Math.min(cw - PAD * 2, 48), 6);
           continue;
         }
-        const pending = isNew ? undefined : edit?.value(r, c);
+        const pending = isNew ? undefined : edit?.value(d, c);
         const v = pending !== undefined ? pending : row[c];
         if (pending !== undefined && !isDel) {
           ctx.fillStyle = palette.mod;
@@ -315,6 +350,8 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
         if (editing && editing.row === r && editing.col === c) continue;
         const st = cellStyle(columns[c], v, palette);
         let text = v === null ? "NULL" : v === DEFAULT_VALUE ? "DEFAULT" : displayText(v);
+        // 查找时要标的文字（下面换成「空」「新」等说明文字时不标）
+        const plain = text;
         let color = st.color;
         let italic = st.italic;
         if (v === "") {
@@ -326,13 +363,44 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
           color = palette.ac;
           italic = false;
         }
+        const findable = !!find && text === plain && (find.col === null || find.col === c);
         if (isDel) color = palette.mu;
         ctx.font = italic ? `italic ${FONT}` : FONT;
         ctx.fillStyle = color;
         text = fit(ctx, text, cw - PAD * 2, charW);
         const tw = isDel ? ctx.measureText(text).width : 0;
         const tx0 = st.right && !italic ? x + cw - PAD - ctx.measureText(text).width : x + PAD;
+        // 查找：先铺匹配的底色，再写字，当前那个匹配最后用深色字盖一遍
+        let cur: [number, number] | null = null;
+        const hits: [number, number][] = [];
+        if (find && findable) {
+          // 截断时末尾的「…」不算
+          const shownLen = text.length < plain.length ? text.length - 1 : text.length;
+          const all = hitsIn(find.re, plain);
+          for (let k = 0; k < all.length; k++) {
+            const [a, b] = all[k];
+            if (a >= shownLen) break;
+            const seg: [number, number] = [a, Math.min(b, shownLen)];
+            hits.push(seg);
+            if (find.current && find.current.row === d && find.current.col === c && find.current.k === k) cur = seg;
+          }
+          for (const [a, b] of hits) {
+            ctx.fillStyle = palette.hit;
+            ctx.fillRect(tx0 + ctx.measureText(text.slice(0, a)).width, y + 3, ctx.measureText(text.slice(a, b)).width, ROW_H - 6);
+          }
+          if (find.current && find.current.row === d && find.current.col === c) curRing = { x, y, w: cw };
+        }
+        ctx.fillStyle = color;
         ctx.fillText(text, tx0, mid(y, ROW_H));
+        if (cur) {
+          const [a, b] = cur;
+          const hx = tx0 + ctx.measureText(text.slice(0, a)).width;
+          ctx.fillStyle = palette.hitCur;
+          ctx.fillRect(hx, y + 3, ctx.measureText(text.slice(a, b)).width, ROW_H - 6);
+          ctx.fillStyle = palette.hitFg;
+          ctx.fillText(text.slice(a, b), hx, mid(y, ROW_H));
+          ctx.fillStyle = color;
+        }
         if (isDel && text) {
           ctx.fillRect(tx0, Math.round((mid(y, ROW_H) - asc / 2) * dpr) / dpr, tw, 1);
         }
@@ -341,6 +409,13 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
         ctx.fillStyle = palette.line;
         ctx.fillRect(off - sx, y + ROW_H - 1, rowW - off + sx, 1);
       }
+    }
+
+    // 当前匹配所在的格加一圈描边
+    if (curRing) {
+      ctx.strokeStyle = palette.warn;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(curRing.x + 0.75, curRing.y + 0.75, curRing.w - 1.5, ROW_H - 1.5);
     }
 
     if (sel && !editing && sel.row >= first && sel.row < last && sel.col >= c0 && sel.col < c1) {
@@ -421,15 +496,25 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
   const select = (next: Sel, extend = false) => {
     setAnchor(extend && next && sel ? (anchor ?? sel.row) : null);
     setSel(next);
-    if (next?.row !== sel?.row) onSelectRow?.(next && next.row < rowCount ? next.row : null);
+    if (next?.row !== sel?.row) {
+      const d = next ? dataRow(next.row) : -1;
+      onSelectRow?.(next && d < rowCount ? d : null);
+    }
   };
-  // 选中行范围变化时通知（导出“选中的行”用）
-  const selEnd = Math.min(hi + 1, rowCount);
+  // 选中行范围变化时通知（导出“选中的行”用）；只显示部分行时，选中的多行在数据里不连续，只报单行
+  let range: [number, number] | null = null;
+  if (lo >= 0 && !view) {
+    const end = Math.min(hi + 1, rowCount);
+    if (lo < end) range = [lo, end];
+  } else if (lo >= 0 && lo === hi && dataRow(lo) < rowCount) {
+    range = [dataRow(lo), dataRow(lo) + 1];
+  }
+  const [r0, r1] = range ?? [-1, -1];
   useEffect(() => {
-    onSelectRows?.(lo >= 0 && lo < selEnd ? [lo, selEnd] : null);
+    onSelectRows?.(r0 >= 0 ? [r0, r1] : null);
     // 只在范围变化时通知
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lo, selEnd]);
+  }, [r0, r1]);
   const hit = (e: React.MouseEvent) => {
     const sc = scroller.current!;
     const rect = sc.getBoundingClientRect();
@@ -454,12 +539,13 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
   };
 
   const startEdit = (row: number, col: number, init?: string) => {
-    if (!edit?.canEdit(row, col)) return false;
+    const d = dataRow(row);
+    if (!edit?.canEdit(d, col)) return false;
     // 已有行且没改过：表格里的值可能被截断，先取完整原值再编辑
-    const needFull = row < rowCount && edit.value(row, col) === undefined;
-    setEditing({ row, col, text: init ?? editText(valueAt(row, col)), touched: init !== undefined, ready: !needFull || init !== undefined });
+    const needFull = d < rowCount && edit.value(d, col) === undefined;
+    setEditing({ row, col, text: init ?? editText(valueAt(d, col)), touched: init !== undefined, ready: !needFull || init !== undefined });
     if (needFull) {
-      void edit.full(row, col).then((full) =>
+      void edit.full(d, col).then((full) =>
         setEditing((e) =>
           e && e.row === row && e.col === col ? { ...e, original: full, text: e.touched ? e.text : editText(full), ready: true } : e,
         ),
@@ -475,8 +561,9 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     editRef.current = null;
     setEditing(null);
     if (save && ed.touched) {
-      const original = ed.row < rowCount ? (ed.original !== undefined ? ed.original : cache.get(ed.row, rowCount)?.[ed.col]) : undefined;
-      edit?.commit(ed.row, ed.col, ed.text, original);
+      const d = dataRow(ed.row);
+      const original = d < rowCount ? (ed.original !== undefined ? ed.original : cache.get(d, rowCount)?.[ed.col]) : undefined;
+      edit?.commit(d, ed.col, ed.text, original);
     }
     const next = move
       ? {
@@ -502,8 +589,9 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
   const revealSeq = edit?.reveal?.seq;
   useEffect(() => {
     const r = edit?.reveal;
-    if (!r || r.row >= total) return;
-    const next = { row: r.row, col: Math.max(0, sel?.col ?? 0) };
+    const at = r ? viewRow(r.row) : -1;
+    if (at < 0 || at >= total) return;
+    const next = { row: at, col: Math.max(0, sel?.col ?? 0) };
     setSel(next);
     scrollIntoView(next);
     scroller.current?.focus();
@@ -514,13 +602,26 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
   const editSeq = edit?.editAt?.seq;
   useEffect(() => {
     const at = edit?.editAt;
-    if (!at || at.row >= total) return;
-    select({ row: at.row, col: at.col });
-    scrollIntoView({ row: at.row, col: at.col });
-    startEdit(at.row, at.col);
+    const row = at ? viewRow(at.row) : -1;
+    if (!at || row < 0 || row >= total) return;
+    select({ row, col: at.col });
+    scrollIntoView({ row, col: at.col });
+    startEdit(row, at.col);
     // 只响应 seq 变化
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editSeq]);
+
+  // 查找：滚到当前匹配
+  const findSeq = find?.seq;
+  useEffect(() => {
+    const cur = find?.current;
+    const row = cur ? viewRow(cur.row) : -1;
+    if (!cur || row < 0 || cur.col >= columns.length || widths.length !== columns.length) return;
+    scrollIntoView({ row, col: cur.col });
+    requestDraw();
+    // 只响应 seq 变化（和列宽算好时）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findSeq, widths.length === columns.length]);
 
   const onMouseDown = (e: React.MouseEvent) => {
     const sc = scroller.current!;
@@ -552,7 +653,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     }
     if (h.row < 0 || h.row >= total || e.button !== 0) return;
     if (h.gutter) {
-      edit!.toggleDelete(h.row);
+      edit!.toggleDelete(dataRow(h.row));
       return;
     }
     if (h.col >= 0) {
@@ -570,7 +671,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
     if (editing) finishEdit(true);
     // 点在已选中的多行里：保留选区
     if (!(hi > lo && h.row >= lo && h.row <= hi)) select({ row: h.row, col: h.col });
-    onCellMenu(h.row, h.col, e.clientX, e.clientY, valueAt(h.row, h.col));
+    onCellMenu(dataRow(h.row), h.col, e.clientX, e.clientY, valueAt(dataRow(h.row), h.col));
   };
 
   const onMouseMove = (e: React.MouseEvent) => {
@@ -581,7 +682,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (!sel) return;
-    if (edit?.onKey?.(e, sel.row, sel.col)) {
+    if (edit?.onKey?.(e, dataRow(sel.row), sel.col)) {
       e.preventDefault();
       return;
     }
@@ -601,7 +702,7 @@ export function CanvasGrid({ resultId, columns, rowCount, sort, onSort, onSelect
       scrollIntoView(next);
     } else if (mod && e.key === "c") {
       e.preventDefault();
-      const v = valueAt(sel.row, sel.col);
+      const v = valueAt(dataRow(sel.row), sel.col);
       if (v !== undefined) void navigator.clipboard.writeText(v === null ? "NULL" : v === DEFAULT_VALUE ? "DEFAULT" : v);
     } else if (edit && !mod && !e.altKey) {
       if (e.key === "Enter" || e.key === "F2") {

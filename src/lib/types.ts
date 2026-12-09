@@ -140,6 +140,8 @@ export interface QuerySummary {
   elapsedMs: number;
   affected: number | null;
   returnsRows: boolean;
+  /** 执行完后还在事务里（BEGIN 之后、MySQL autocommit = 0），修改要提交后才生效 */
+  inTx: boolean;
 }
 
 export interface DbError {
@@ -278,12 +280,14 @@ export interface DdlLine {
   parts: DdlPart[];
 }
 
-export type FilterOp = "eq" | "ne" | "gt" | "ge" | "lt" | "le" | "contains" | "isnull" | "notnull";
+export type FilterOp = "eq" | "ne" | "gt" | "ge" | "lt" | "le" | "contains" | "isnull" | "notnull" | "anycontains";
 
 export interface Filter {
   column: string;
   op: FilterOp;
   value: string;
+  /** anycontains：这些列里任意一列包含 value（表格里查找「在整张表里搜」） */
+  columns?: string[];
 }
 
 export interface BrowseRequest {
@@ -686,6 +690,8 @@ export interface AiOverview {
   recordHistory: boolean;
   /** AI 客户端要启动的程序和参数 */
   command: string;
+  /** 路径靠不住：translocated（macOS 临时位置）、volume（dmg 或外接磁盘） */
+  commandWarning: "translocated" | "volume" | null;
   args: string[];
   connections: { id: string; access: boolean; sensitive: number; restrictedTables: number; suggestions: number }[];
 }
