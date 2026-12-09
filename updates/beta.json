@@ -1,14 +1,14 @@
 {
-  "version": "0.3.3",
-  "notes": "{\"zh-Hans\": [[\"fixed\", \"选中一个格子后把表格滚开再直接打字，整个表格会变成空白、只剩编辑框；现在会先滚回那一格再编辑\"]], \"zh-Hant\": [[\"fixed\", \"選取一個儲存格後把表格捲開再直接打字，整個表格會變成空白、只剩編輯框；現在會先捲回那一格再編輯\"]], \"en\": [[\"fixed\", \"Typing into a selected cell after scrolling it out of view blanked the whole table except the editor; the table now scrolls back to the cell first\"]]}",
-  "pub_date": "2026-12-09T08:34:27Z",
+  "version": "0.3.4",
+  "notes": "{\"zh-Hans\": [[\"new\", \"查询结果也能点行号选整行、点列名选整列，可以拖动或按 ⇧ / ⌘ 多选；选中后可以复制为 JSON、CSV、IN (…)，或者隐藏列。单表查询还能复制为 INSERT\"]], \"zh-Hant\": [[\"new\", \"查詢結果也能按列號選整列、按欄名選整欄，可以拖曳或用 ⇧ / ⌘ 多選；選取後可以複製為 JSON、CSV、IN (…)，或者隱藏欄。單表查詢還能複製為 INSERT\"]], \"en\": [[\"new\", \"Query results now let you pick whole rows by their numbers and whole columns by their headers — drag, or use ⇧ / ⌘ to pick several — then copy them as JSON, CSV or IN (…), or hide columns. Results from a single table can also be copied as INSERT statements\"]]}",
+  "pub_date": "2026-12-09T15:40:41Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1FFSHJZdTk3L0c2Q1U0RndIRUFvWHhENUk1d3h3eGUva3hUc0lITGNnMVN5cElIL2gycEI4QWRCR2JlcjFiNlJlczYrNUlMR1JZbXd5RnJNajNTSFFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODA1MjM3CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4zLjMKWk9tME5PZXVmQmZhRWpGamQ4UW5BdmZxTDM2VkZid0JveXNqMnFFR200dHdlTTRiU1BEaEI5VWVxdUhaREcxd1E1UVFaV2R5L2t2OVhpUmFaekdvQ1E9PQo=",
-      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.3.3/Mooring_0.3.3_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1V5RWlUenhrRmRpME5CSk0vZmViRVpDcUZQcURydGFNTDFBbk8zczVUbHZLanRibVFlTTcvVWJvMXhjYmxJT0dEYW1ocjV2T0lzaXRQamlEUFJuVlE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODMwODExCWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4zLjQKdGExRy9KT1N1MFRlekoxTDNsRUFmUE5hWEpDeGpwV1MraFh1a1A3aWs4aHJrZ09PSUlTckVkdnU0c01YOTNuWHFFV2l4dkM5ODhtM2htd0p1WkFKQ3c9PQo=",
+      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.3.4/Mooring_0.3.4_aarch64.app.tar.gz"
     }
   },
   "mooring": {
-    "size": 11236311
+    "size": 11237468
   }
 }
