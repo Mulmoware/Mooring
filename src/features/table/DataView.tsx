@@ -15,6 +15,7 @@ import { buildEdit, clearPending, editInfo, isDirty, newRowValues, updatePending
 import { CellMenu, EditBar, SqlPreview, Toast, shownValue, summaryText, useToast, type Failure, type MenuItem } from "./EditParts";
 import { FindBar, modKey } from "./FindBar";
 import { compile, findAll, type FindOpts } from "./find";
+import { PickBar, colStats as statsOf, colText, colsTsv, insertSql, jsonValue, rowsCsv, rowsJson, sqlLiteral, type PickBarProps } from "./pick";
 
 /** 筛选表单里能选的条件（anycontains 只由查找栏「在整张表里搜」生成） */
 type FormOp = Exclude<FilterOp, "anycontains">;
@@ -190,27 +191,6 @@ function FilterBar({
       </button>
     </div>
   );
-}
-
-function sqlLiteral(v: Cell, col: Column) {
-  if (v === null) return "NULL";
-  if (col.kind === "number" && /^-?\d+(\.\d+)?$/.test(v)) return v;
-  if (col.kind === "bool") return v === "t" || v === "true" || v === "1" ? "TRUE" : "FALSE";
-  return `'${v.replace(/'/g, "''")}'`;
-}
-
-function jsonValue(v: Cell, col: Column): unknown {
-  if (v === null) return null;
-  if (col.kind === "number" && /^-?\d+(\.\d+)?$/.test(v) && Number.isSafeInteger(Math.trunc(Number(v)))) return Number(v);
-  if (col.kind === "bool") return v === "t" || v === "true" || v === "1";
-  if (col.kind === "json") {
-    try {
-      return JSON.parse(v);
-    } catch {
-      return v;
-    }
-  }
-  return v;
 }
 
 function RowDetail({
@@ -409,52 +389,6 @@ async function rowValues(p: Pending, rowCount: number, row: number): Promise<Cel
   const orig = await api.fetchRow(p.resultId, row);
   const edits = p.cells[row] ?? {};
   return orig.map((v, i) => (i in edits ? edits[i] : v));
-}
-
-interface PickBarProps {
-  title: string;
-  sub: string;
-  actions: { label: string; act: () => void; danger?: boolean }[];
-  onClose: () => void;
-  closeLabel: string;
-}
-
-/** 选中整行 / 整列后，表格底部浮出的操作栏 */
-function PickBar({ title, sub, actions: acts, onClose, closeLabel }: PickBarProps) {
-  return (
-    <div
-      role="toolbar"
-      aria-label={title}
-      className="absolute bottom-3.5 left-1/2 z-[15] flex -translate-x-1/2 items-center gap-1.5 rounded-xl border border-bd bg-menu py-1.5 pr-1.5 pl-3.5 whitespace-nowrap shadow-[0_12px_32px_var(--shadow)] backdrop-blur-[24px] backdrop-saturate-[1.3]"
-    >
-      <b className="font-semibold">{title}</b>
-      {sub && <span className="mr-1.5 font-mono text-xs text-mu">{sub}</span>}
-      {acts.map((a) => (
-        <button
-          key={a.label}
-          type="button"
-          onClick={a.act}
-          className={cn(
-            "h-7 rounded-[7px] border px-2.5 text-[12.5px]",
-            a.danger ? "border-prod font-semibold text-prod hover:bg-prod-soft" : "border-bd text-tx hover:bg-sel/60",
-          )}
-        >
-          {a.label}
-        </button>
-      ))}
-      <button
-        type="button"
-        onClick={onClose}
-        aria-label={closeLabel}
-        title={`${closeLabel} Esc`}
-        className="flex size-7 items-center justify-center rounded-[7px] text-mu hover:bg-sel/60"
-      >
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" aria-hidden>
-          <path d="M6 6l12 12M18 6L6 18" />
-        </svg>
-      </button>
-    </div>
-  );
 }
 
 /** block：右键时选中的格子（多于一格时菜单里的操作对整块生效） */
@@ -1017,8 +951,7 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
     for (let r = 0; r < rowCount + pending.added.length; r++) if (!pending.deleted[r]) rows.push(r);
     void valuesOf(rows).then((vals) => {
       if (!live) return;
-      const vs = vals.map((v) => v[c]);
-      setColStats({ n: vs.length, uniq: new Set(vs.map((v) => (v === null ? "\u0000null" : v))).size, nulls: vs.filter((v) => v === null).length });
+      setColStats(statsOf(vals.map((v) => v[c])));
     });
     return () => {
       live = false;
@@ -1027,30 +960,10 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
   }, [pick.cols.join(","), resultId, pending.rev]);
   const engine = engineOf(tab.connId);
   const clearPick = () => setPick({ rows: [], cols: [] });
-  const insertOf = (vals: Cell[]) =>
-    `INSERT INTO ${qualifiedName(tt.schema, tt.name, engine)} (${columns.map((c) => quoteIdent(engine, c.name)).join(", ")})\nVALUES (${columns
-      .map((c, i) => (vals[i] === DEFAULT_VALUE ? "DEFAULT" : sqlLiteral(vals[i], c)))
-      .join(", ")});`;
-  const csvCell = (v: Cell) => {
-    if (v === null) return "";
-    const x = v === DEFAULT_VALUE ? "DEFAULT" : v;
-    // 和导出 CSV 一样防公式注入（OWASP CSV Injection）：像公式的值放进引号，前面加制表符，表格软件当文本
-    const formula = /^\s*[=+\-@＝＋－＠]/.test(x) && !/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(x);
-    if (formula) return `"\t${x.replace(/"/g, '""')}"`;
-    return /[",\r\n]/.test(x) ? `"${x.replace(/"/g, '""')}"` : x;
-  };
+  const insertOf = (vals: Cell[]) => insertSql(qualifiedName(tt.schema, tt.name, engine), engine, columns, vals);
   const copyRows = async (kind: "insert" | "json" | "csv") => {
     const vals = await valuesOf(pick.rows);
-    const text =
-      kind === "insert"
-        ? vals.map(insertOf).join("\n")
-        : kind === "json"
-          ? JSON.stringify(
-              vals.map((v) => Object.fromEntries(columns.map((c, i) => [c.name, v[i] === DEFAULT_VALUE ? null : jsonValue(v[i], c)]))),
-              null,
-              2,
-            )
-          : [columns.map((c) => csvCell(c.name)).join(","), ...vals.map((v) => v.map(csvCell).join(","))].join("\n");
+    const text = kind === "insert" ? vals.map(insertOf).join("\n") : kind === "json" ? rowsJson(columns, vals) : rowsCsv(columns, vals);
     await api.clipboardWrite(text);
     say(t(`pick.copied.${kind}`, { n: vals.length }));
   };
@@ -1061,20 +974,14 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
     for (let r = 0; r < rowCount + pending.added.length; r++) if (!pending.deleted[r]) rows.push(r);
     const all = await valuesOf(rows);
     if (cs.length > 1) {
-      // 多列：制表符分列，第一行是列名，可以直接贴进表格软件
-      const show = (v: Cell) => (v === null ? "NULL" : v === DEFAULT_VALUE ? "DEFAULT" : v.replace(/\r?\n/g, " ").replace(/\t/g, " "));
-      const text = [cs.map((c) => columns[c].name).join("\t"), ...all.map((v) => cs.map((c) => show(v[c])).join("\t"))].join("\n");
-      await api.clipboardWrite(text);
+      await api.clipboardWrite(colsTsv(columns, cs, all));
       say(t("pick.copied.cols", { n: cs.length, rows: all.length }));
       return;
     }
     const c = cs[0];
     const vs = all.map((v) => v[c]).filter((v) => v !== DEFAULT_VALUE);
     const col = columns[c];
-    const text = asIn
-      ? `${quoteIdent(engine, col.name)} IN (${[...new Set(vs.filter((v) => v !== null))].map((v) => sqlLiteral(v, col)).join(", ")})`
-      : vs.map((v) => (v === null ? "NULL" : v)).join("\n");
-    await api.clipboardWrite(text);
+    await api.clipboardWrite(colText(engine, col, vs, asIn));
     say(asIn ? t("pick.copied.in", { col: col.name }) : t("pick.copied.col", { n: vs.length }));
   };
   const colEditable = pick.cols.length > 0 && info.editable && pick.cols.every((c) => !keyCols.includes(c));

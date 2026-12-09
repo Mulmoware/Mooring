@@ -157,6 +157,37 @@ if (scene === "main") {
   actions.expand(metaKey("c-shop"));
   await sleep(300);
   await actions.run("tab-1", lang === "en" ? D.QUERY_EN : D.QUERY);
+} else if (scene === "respick") {
+  // 查询结果：拖动行号选几行（what=rows），或点列名再 ⌘ 加选一列（what=cols）；q=single 时用单表查询（能复制为 INSERT）
+  const q = params.get("q") === "single" ? "SELECT id, name, city FROM customers WHERE city = 'Hangzhou';" : lang === "en" ? D.QUERY_EN : D.QUERY;
+  actions.openSqlTab("c-shop", q);
+  actions.expand(metaKey("c-shop"));
+  await sleep(300);
+  await actions.run("tab-1", q);
+  await sleep(400);
+  const grid = await until(() => document.querySelector<HTMLElement>("[role=grid]"));
+  const r = grid.getBoundingClientRect();
+  const y = (row: number) => r.top + 33 + row * 30 + 15;
+  const down = (x: number, yy: number, mod: MouseEventInit = {}) =>
+    grid.dispatchEvent(new MouseEvent("mousedown", { clientX: x, clientY: yy, button: 0, bubbles: true, ...mod }));
+  const up = (x: number, yy: number) => window.dispatchEvent(new MouseEvent("mouseup", { clientX: x, clientY: yy }));
+  if (params.get("what") === "cols") {
+    const head = r.top + 15;
+    down(r.left + 44 + 60, head);
+    up(r.left + 44 + 60, head);
+    await sleep(100);
+    down(r.left + 44 + 108 + 123 + 40, head, { metaKey: true });
+    up(r.left + 44 + 108 + 123 + 40, head);
+    if (params.get("hide")) {
+      await sleep(200);
+      byText("button", "隐藏")?.click();
+    }
+  } else {
+    down(r.left + 20, y(1));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + 20, clientY: y(2) }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + 20, clientY: y(3) }));
+    up(r.left + 20, y(3));
+  }
 } else if (scene === "pickrows" || scene === "pickcol") {
   // 表数据：点行号选中多行 / 点列名选中整列，底部浮出操作栏
   actions.expand(metaKey("c-shop-stg"));
