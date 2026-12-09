@@ -2845,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "mooring"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arboard",
  "encoding_rs",
