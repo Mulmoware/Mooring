@@ -17,6 +17,8 @@
 
 Mooring is a native desktop database client built with Rust and Tauri. Query results stay in the Rust process and the grid only pulls the rows on screen, so large results scroll smoothly without loading everything into the window.
 
+<p align="center"><img src="assets/screenshots/main-en.png" alt="Mooring main window: connection tree, SQL editor and query results"></p>
+
 ## Features
 
 **Databases**
@@ -65,6 +67,8 @@ Mooring is a native desktop database client built with Rust and Tauri. Query res
 
 **1Password**
 
+<p align="center"><img src="assets/screenshots/onepassword-en.png" alt="Adding a database connection from 1Password"></p>
+
 Mooring can read connections from 1Password Database items through the official [1Password CLI](https://developer.1password.com/docs/cli/get-started/) (`op`), with the 1Password desktop app integration turned on.
 
 - Add single items, or link a whole vault: new items appear as connections, renamed items follow, and removed items disappear
@@ -75,6 +79,8 @@ Mooring can read connections from 1Password Database items through the official 
 
 AI tools that speak [MCP](https://modelcontextprotocol.io), such as Claude Code, Claude Desktop and Cursor, can read the databases you allow through Mooring. Copy one line of config from Settings → AI to connect them.
 
+<p align="center"><img src="assets/screenshots/claude-en.png" alt="Asking an AI in the terminal to find slow queries through Mooring (illustration)"></p>
+
 - Off by default, and each connection has to be allowed on its own; AI never sees passwords, and the connection list shows only names, database types and environments
 - Read table structure, run read-only queries and `EXPLAIN`, query MongoDB and Redis, and find the slowest statements from `pg_stat_statements` / `performance_schema`
 - Set each table to queryable, structure only, or hidden
@@ -82,6 +88,8 @@ AI tools that speak [MCP](https://modelcontextprotocol.io), such as Claude Code,
 - When AI sees personal data that isn't masked, it asks you whether to mask it. AI can only add masks; removing one is up to you in Mooring
 - Queries run by AI are recorded in Query History with an "AI" tag (you can turn this off)
 - macOS for now; on Linux, Mooring has to be open first; not yet on Windows
+
+<p align="center"><img src="assets/screenshots/ai-en.png" alt="Settings → AI: allowed connections, sensitive columns and restricted tables"></p>
 
 **Look and feel**
 

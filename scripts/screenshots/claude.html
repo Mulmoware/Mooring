@@ -1,0 +1,88 @@
+<!doctype html>
+<!-- README 用的示意图：在终端里让 AI 通过 Mooring 查库（内容是编的，用来说明用法） -->
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      html, body { margin: 0; background: transparent; }
+      .win {
+        position: absolute; left: 40px; top: 30px; width: 1280px; height: 800px; box-sizing: border-box;
+        border-radius: 12px; overflow: hidden; background: #1d1c1a; color: #e6e1d8;
+        box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.5), 0 22px 50px rgba(0, 0, 0, 0.3), 0 4px 12px rgba(0, 0, 0, 0.15);
+        font: 15px/1.62 "JetBrains Mono", "SF Mono", Menlo, "PingFang SC", monospace;
+      }
+      .bar { height: 38px; display: flex; align-items: center; justify-content: center; background: #2a2825; color: #9c958a; font-size: 13px; position: relative; }
+      .lights { position: absolute; left: 18px; top: 13px; display: flex; gap: 8px; }
+      .lights i { width: 12px; height: 12px; border-radius: 50%; }
+      .body { padding: 20px 30px; white-space: pre-wrap; }
+      .user { color: #f3efe7; background: #2b2926; border-left: 3px solid #7fa37a; padding: 6px 12px; margin: 0 0 14px; }
+      .tool { color: #b7d3a8; }
+      .dot { color: #7fa37a; }
+      .mu { color: #8d877c; }
+      .tok { color: #e2b86b; }
+      .code { color: #9fc1e0; }
+      .warn { color: #e39b7b; }
+      .ans { color: #e6e1d8; margin-top: 6px; }
+      b { color: #fff; font-weight: 600; }
+      [data-lang] { display: none; }
+    </style>
+  </head>
+  <body>
+    <div class="win">
+      <div class="bar"><div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>~/shop — claude</div>
+<div class="body" data-lang="zh-Hans"><div class="user">&gt; shop-prod 最近有没有特别慢的查询？帮我找找原因</div><span class="dot">●</span> <span class="tool">mooring · slow_queries</span> <span class="mu">(shop-prod，按总耗时)</span>
+<span class="mu">  ⎿  4,812 次  平均 182 ms</span>  <span class="code">SELECT … FROM orders WHERE customer_id = $1 AND status = $2 ORDER BY created_at DESC</span>
+<span class="mu">     1,290 次  平均  64 ms</span>  <span class="code">SELECT … FROM order_items WHERE order_id = ANY($1)</span>
+<span class="mu">       318 次  平均  41 ms</span>  <span class="code">UPDATE products SET stock = stock - $1 WHERE id = $2</span>
+
+<span class="dot">●</span> <span class="tool">mooring · describe_table</span> <span class="mu">(public.orders)</span>
+<span class="mu">  ⎿  索引：orders_pkey (id)、orders_created_at_idx (created_at)</span>
+
+<span class="dot">●</span> <span class="tool">mooring · query</span> <span class="mu">(shop-prod)</span>
+<span class="mu">  ⎿  </span><span class="code">EXPLAIN SELECT * FROM orders WHERE customer_id = 10234 AND status = 'paid' ORDER BY created_at DESC</span>
+<span class="mu">     Sort  →  Seq Scan on orders  (rows=312904)  Filter: customer_id = 10234 AND status = 'paid'</span>
+
+<span class="dot">●</span> <span class="tool">mooring · query</span> <span class="mu">(shop-prod)</span>
+<span class="mu">  ⎿  </span><span class="code">SELECT id, name, email, city FROM customers WHERE id = 10234</span>
+<span class="mu">     10234  </span><span class="tok">name_51d3a0c2e7f4</span>  <span class="tok">email_8d02c41a9b7f</span><span class="mu">  Singapore      </span><span class="warn">name、email 已遮蔽</span>
+
+<div class="ans">最慢的是<b>按客户查订单</b>：一共执行了 4,812 次，平均 182 ms。orders 上没有 customer_id 的索引，
+每次都要把 31 万行全扫一遍再排序。建议加一个组合索引（PostgreSQL 可以不锁表在线创建）：
+
+  <span class="code">CREATE INDEX CONCURRENTLY orders_customer_status_created_idx
+    ON orders (customer_id, status, created_at DESC);</span>
+
+加完之后这条应该能降到 1 ms 左右。第二条 order_items 的查询已经走索引，主要是调用次数多，
+可以看看应用里是不是在循环里逐个查订单明细。</div></div>
+<div class="body" data-lang="en"><div class="user">&gt; Are there any slow queries on shop-prod lately? Find out why</div><span class="dot">●</span> <span class="tool">mooring · slow_queries</span> <span class="mu">(shop-prod, by total time)</span>
+<span class="mu">  ⎿  4,812 calls  mean 182 ms</span>  <span class="code">SELECT … FROM orders WHERE customer_id = $1 AND status = $2 ORDER BY created_at DESC</span>
+<span class="mu">     1,290 calls  mean  64 ms</span>  <span class="code">SELECT … FROM order_items WHERE order_id = ANY($1)</span>
+<span class="mu">       318 calls  mean  41 ms</span>  <span class="code">UPDATE products SET stock = stock - $1 WHERE id = $2</span>
+
+<span class="dot">●</span> <span class="tool">mooring · describe_table</span> <span class="mu">(public.orders)</span>
+<span class="mu">  ⎿  Indexes: orders_pkey (id), orders_created_at_idx (created_at)</span>
+
+<span class="dot">●</span> <span class="tool">mooring · query</span> <span class="mu">(shop-prod)</span>
+<span class="mu">  ⎿  </span><span class="code">EXPLAIN SELECT * FROM orders WHERE customer_id = 10234 AND status = 'paid' ORDER BY created_at DESC</span>
+<span class="mu">     Sort  →  Seq Scan on orders  (rows=312904)  Filter: customer_id = 10234 AND status = 'paid'</span>
+
+<span class="dot">●</span> <span class="tool">mooring · query</span> <span class="mu">(shop-prod)</span>
+<span class="mu">  ⎿  </span><span class="code">SELECT id, name, email, city FROM customers WHERE id = 10234</span>
+<span class="mu">     10234  </span><span class="tok">name_51d3a0c2e7f4</span>  <span class="tok">email_8d02c41a9b7f</span><span class="mu">  Singapore      </span><span class="warn">name and email are masked</span>
+
+<div class="ans">The slowest one is <b>looking up a customer's orders</b>: 4,812 calls at 182 ms on average. orders has no
+index on customer_id, so every call scans all 312k rows and then sorts them. Add a composite index
+(PostgreSQL can build it without locking the table):
+
+  <span class="code">CREATE INDEX CONCURRENTLY orders_customer_status_created_idx
+    ON orders (customer_id, status, created_at DESC);</span>
+
+That should bring it down to about 1 ms. The order_items query already uses an index; it is slow
+mostly because it runs so often, so check whether the app fetches order lines one order at a time.</div></div>
+    </div>
+    <script>
+      const lang = new URLSearchParams(location.search).get("lang") ?? "zh-Hans";
+      document.querySelector(`[data-lang="${lang === "en" ? "en" : "zh-Hans"}"]`).style.display = "block";
+    </script>
+  </body>
+</html>

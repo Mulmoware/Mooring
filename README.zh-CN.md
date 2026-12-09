@@ -17,6 +17,8 @@
 
 Mooring 是用 Rust 和 Tauri 写的桌面数据库客户端。查询结果放在 Rust 进程里，表格只取屏幕上看得到的行，结果再大也能顺畅滚动，不会把整份数据塞进窗口。
 
+<p align="center"><img src="assets/screenshots/main-zh.png" alt="Mooring 主窗口：连接树、SQL 编辑器和查询结果"></p>
+
 ## 功能
 
 **数据库**
@@ -65,6 +67,8 @@ Mooring 是用 Rust 和 Tauri 写的桌面数据库客户端。查询结果放�
 
 **1Password**
 
+<p align="center"><img src="assets/screenshots/onepassword-zh.png" alt="从 1Password 添加数据库连接"></p>
+
 Mooring 通过官方的 [1Password CLI](https://developer.1password.com/docs/cli/get-started/)（`op`）读取 1Password 里的「数据库」条目，需要在 1Password 桌面版里打开 CLI 集成。
 
 - 可以单独添加条目，也可以关联整个保险库：新条目自动成为连接，条目改名跟着改，条目删了连接也移除
@@ -75,6 +79,8 @@ Mooring 通过官方的 [1Password CLI](https://developer.1password.com/docs/cli
 
 Claude Code、Claude Desktop、Cursor 等支持 [MCP](https://modelcontextprotocol.io) 的 AI 工具可以通过 Mooring 只读访问你允许的数据库，在「设置 → AI」里复制一行配置即可接入。
 
+<p align="center"><img src="assets/screenshots/claude-zh.png" alt="在终端里让 AI 通过 Mooring 找慢查询（示意）"></p>
+
 - 默认关闭，每个连接要单独允许；AI 看不到密码，连接列表里也只有名字、数据库类型和环境
 - 看表结构、执行只读查询和 `EXPLAIN`、查 MongoDB 和 Redis，以及从 `pg_stat_statements` / `performance_schema` 找出最慢的语句
 - 每张表可以设为「可查」「只给结构」或「隐藏」
@@ -82,6 +88,8 @@ Claude Code、Claude Desktop、Cursor 等支持 [MCP](https://modelcontextprotoc
 - AI 发现结果里有没遮的敏感数据时，会先问你要不要遮蔽；AI 只能加遮蔽，取消要你自己在 Mooring 里操作
 - AI 执行的查询会记进查询历史并标上「AI」，可以关掉
 - 目前支持 macOS；Linux 上需要先打开 Mooring，Windows 暂不支持
+
+<p align="center"><img src="assets/screenshots/ai-zh.png" alt="设置 → AI：允许的连接、敏感字段和受限的表"></p>
 
 **外观**
 
