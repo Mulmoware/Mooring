@@ -34,6 +34,7 @@ Mooring is a native desktop database client built with Rust and Tauri. Query res
 - SQL editor with syntax highlighting; run the whole script or just the selected text
 - Results stream in while the query runs, and can be cancelled
 - Errors point to the exact position in your SQL
+- Several statements run one by one, each with its own result, and the editor marks which ones succeeded or failed; a `BEGIN … COMMIT` can span several runs, and other tabs can't slip into the open transaction
 - Query history (⌘Y): search, filter by status or connection, save queries you want to keep
 
 **Tables**
@@ -70,6 +71,18 @@ Mooring can read connections from 1Password Database items through the official 
 - Host, port, user, database and TLS settings come from the item, including a full connection URI in the server field
 - When you unlink a vault you choose whether to keep the connections as plain ones (without the password), link them item by item, or delete them; open sessions are closed right away
 
+**AI (MCP)**
+
+AI tools that speak [MCP](https://modelcontextprotocol.io), such as Claude Code, Claude Desktop and Cursor, can read the databases you allow through Mooring. Copy one line of config from Settings → AI to connect them.
+
+- Off by default, and each connection has to be allowed on its own; AI never sees passwords, and the connection list shows only names, database types and environments
+- Read table structure, run read-only queries and `EXPLAIN`, query MongoDB and Redis, and find the slowest statements from `pg_stat_statements` / `performance_schema`
+- Set each table to queryable, structure only, or hidden
+- Sensitive columns (passwords, phone numbers, emails, ID numbers, bank cards and more) are spotted from their names and comments. Masked secrets come back as `[hidden]`, other values as stable tokens (the same value gives the same token, so AI can still count, group and join), and masked columns cannot be filtered on or computed with
+- When AI sees personal data that isn't masked, it asks you whether to mask it. AI can only add masks; removing one is up to you in Mooring
+- Queries run by AI are recorded in Query History with an "AI" tag (you can turn this off)
+- macOS for now; on Linux, Mooring has to be open first; not yet on Windows
+
 **Look and feel**
 
 - Light and dark themes, accent colours, optional translucent sidebar on macOS
@@ -85,6 +98,7 @@ Mooring can read connections from 1Password Database items through the official 
 - **Read-only is enforced by the server where possible**: PostgreSQL and MySQL sessions are put into read-only transaction mode, Redis commands are checked against the server's own command flags, and MongoDB edits are refused.
 - **CSV exports guard against formula injection**: cells that start with `=`, `+`, `-` or `@` are prefixed so spreadsheets show them as text (on by default, can be turned off per export).
 - **Exports are written to a temporary file first** and moved into place when complete, so a failed export never leaves a half-written file over your old one.
+- **AI can only read.** AI sessions are always read-only and return at most 1,000 rows. Only a single query (or its `EXPLAIN`) is accepted, and on connections with rules, views, user-defined functions and system catalogs are refused so the rules can't be bypassed. System tables that hold credentials or other sessions' raw SQL (such as `pg_authid`, `pg_stat_activity`, `mysql.user` and `performance_schema`) are refused on every connection, and Redis only allows commands that read keys and values. AI tools talk to Mooring over a local socket only you can access, never over the network.
 - **No telemetry.** Apart from your own databases, the only network request is the update check to GitHub, which you can turn off in Settings → About. Updates are signed and verified before they are installed.
 
 ## Download
@@ -115,7 +129,7 @@ pnpm tauri build    # build an unsigned release bundle
 - Import and export connections, with passwords optionally encrypted by a passphrase
 - SSH tunnels and custom CA certificates
 - Redis Cluster and Sentinel; editing lists, sets and sorted sets
-- AI assistant with your own API key
+- Database health check: connections, cache, locks, indexes, maintenance, both in the app and for AI
 
 ## License
 
