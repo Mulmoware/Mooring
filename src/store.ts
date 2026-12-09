@@ -115,6 +115,10 @@ export interface Tab {
   run: RunState;
   /** 一次运行了多条语句时有值；运行中 run 是 running，结束后是 idle，各条的结果在这里 */
   batch?: BatchState;
+  /** 单条运行时，语句（去掉开头空白）在编辑器文档里的起点：编辑器左侧据此标出执行结果 */
+  runAt?: number;
+  /** 每次运行（单条或一批）的编号：编辑器据此认出同一次运行的标记，保留它们跟着编辑移动后的位置 */
+  runSeq?: number;
   cursor: { line: number; col: number };
 }
 
@@ -132,6 +136,8 @@ interface State {
   settings: { open: boolean; section: SettingsSection };
   /** 查询历史页（⌘Y）盖在标签内容上；rev 每记一条加一，打开的历史页据此刷新 */
   history: { open: boolean; rev: number };
+  /** AI（MCP）访问：总开关，以及允许 AI 访问的连接（侧边栏标记用） */
+  ai: { enabled: boolean; access: string[] };
   /** 导出对话框；null 为关闭 */
   exportReq: ExportRequest | null;
   /** 对象树的数据，键见 metaKey */
@@ -155,6 +161,7 @@ interface State {
 
 let state: State = {
   conns: [],
+  ai: { enabled: false, access: [] },
   groups: [],
   tabs: [],
   activeTabId: null,
@@ -304,6 +311,12 @@ export const actions = {
 
   dismissOpSync() {
     set((s) => ({ opSync: { running: s.opSync.running, results: null, error: null, added: [] } }));
+  },
+
+  async loadAi() {
+    const o = await api.aiOverview();
+    set({ ai: { enabled: o.enabled, access: o.connections.filter((c) => c.access).map((c) => c.id) } });
+    return o;
   },
 
   async loadConnections() {
@@ -625,6 +638,7 @@ export const actions = {
   closeTab(id: string) {
     const tab = state.tabs.find((t) => t.id === id);
     if (tab) releaseTab(tab);
+    void api.releaseOwner(id).catch(() => {});
     set((s) => {
       const idx = s.tabs.findIndex((t) => t.id === id);
       const tabs = s.tabs.filter((t) => t.id !== id);
@@ -680,7 +694,8 @@ export const actions = {
       releaseTab(tab);
       patchTab(tabId, { batch: undefined });
     }
-    await execute(tabId, sql, offset, () => api.runQuery(tab.connId, null, sql, (ev) => onEvent(tabId, ev)));
+    patchTab(tabId, { runAt: offset + (sql.length - sql.trimStart().length), runSeq: ++runSeq });
+    await execute(tabId, sql, offset, () => api.runQuery(tab.connId, null, sql, (ev) => onEvent(tabId, ev), tabId));
   },
 
   async cancel(tabId: string) {
@@ -719,6 +734,9 @@ async function execute(tabId: string, sql: string, offset: number, fn: () => Pro
 }
 
 /** 逐条运行多条语句：在同一会话里按顺序执行（BEGIN … COMMIT 也能用），一条失败或被取消就停下，后面的不执行 */
+/** 运行编号，见 QueryTab.runSeq */
+let runSeq = 0;
+
 async function executeBatch(tabId: string, items: { sql: string; offset: number }[]) {
   const tab = state.tabs.find((t) => t.id === tabId);
   if (!tab) return;
@@ -726,22 +744,34 @@ async function executeBatch(tabId: string, items: { sql: string; offset: number 
   const list: BatchItem[] = items.map((i) => ({ ...i, run: { kind: "idle" } }));
   const setItem = (i: number, run: BatchItem["run"]) =>
     patchTab(tabId, (t) => (t.batch ? { batch: { ...t.batch, items: t.batch.items.map((x, j) => (j === i ? { ...x, run } : x)) } } : {}));
-  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 }, batch: { items: list, view: null } });
+  patchTab(tabId, { run: { kind: "running", startedAt: performance.now(), rows: 0 }, batch: { items: list, view: null }, runSeq: ++runSeq });
   cancelRequested.delete(tabId);
+  // 整批占住会话（标签 id 作占用者）：两条语句之间别的标签的查询插不进来，不然会混进这批的 BEGIN … COMMIT
   try {
     for (let i = 0; i < list.length; i++) {
       // 标签关了就不再往下执行
       const cur = state.tabs.find((t) => t.id === tabId);
       if (!cur?.batch) return;
+      // 点了取消：上一条可能在取消前已经执行完（结果是成功），后面的就不再派发
+      if (cancelRequested.has(tabId)) {
+        for (let j = i; j < list.length; j++) setItem(j, { kind: "skipped" });
+        return;
+      }
       setItem(i, { kind: "running", startedAt: performance.now(), rows: 0 });
       const run = await attempt(cur, list[i].sql, list[i].offset, () =>
-        api.runQuery(cur.connId, null, list[i].sql, (ev) =>
-          patchTab(tabId, (t) => {
-            const item = t.batch?.items[i];
-            if (!t.batch || item?.run.kind !== "running") return {};
-            const next: RunState = ev.type === "started" ? { ...item.run, resultId: ev.resultId, columns: ev.columns } : { ...item.run, rows: ev.rows };
-            return { batch: { ...t.batch, items: t.batch.items.map((x, j) => (j === i ? { ...x, run: next } : x)) } };
-          }),
+        api.runQuery(
+          cur.connId,
+          null,
+          list[i].sql,
+          (ev) =>
+            patchTab(tabId, (t) => {
+              const item = t.batch?.items[i];
+              if (!t.batch || item?.run.kind !== "running") return {};
+              const next: RunState = ev.type === "started" ? { ...item.run, resultId: ev.resultId, columns: ev.columns } : { ...item.run, rows: ev.rows };
+              return { batch: { ...t.batch, items: t.batch.items.map((x, j) => (j === i ? { ...x, run: next } : x)) } };
+            }),
+          tabId,
+          { first: i === 0, more: i < list.length - 1 },
         ),
       );
       // 运行期间标签被关掉：结果没人看了，直接释放
@@ -752,10 +782,11 @@ async function executeBatch(tabId: string, items: { sql: string; offset: number 
       setItem(i, run);
       if (run.kind !== "done") {
         for (let j = i + 1; j < list.length; j++) setItem(j, { kind: "skipped" });
-        break;
+        return;
       }
     }
   } finally {
+    void api.endBatch(tabId).catch(() => {});
     cancelRequested.delete(tabId);
     patchTab(tabId, (t) => (t.run.kind === "running" ? { run: { kind: "idle" } } : {}));
   }

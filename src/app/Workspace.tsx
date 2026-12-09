@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "@/i18n";
 import { ENV_COLOR } from "@/lib/env";
 import { cn } from "@/lib/utils";
-import { SqlEditor, forgetEditorState, type EditorHandle } from "@/features/editor/SqlEditor";
+import { SqlEditor, forgetEditorState, type EditorHandle, type RunMark, type RunMarkStatus } from "@/features/editor/SqlEditor";
 import { ResultPanel, errorLocation } from "@/features/results/ResultPanel";
 import { TablePane } from "@/features/table/TablePane";
 import { RedisPane } from "@/features/redis/RedisPane";
@@ -13,7 +13,7 @@ import { forgetMongoTab } from "@/features/mongo/state";
 import { forgetDesigner, useDesignerDirty } from "@/features/designer/state";
 import { clearPending, useDirtyTabs } from "@/features/table/edits";
 import { ICON } from "@/lib/icons";
-import { actions, useStore, type Tab } from "@/store";
+import { actions, useStore, type BatchItem, type Tab } from "@/store";
 import { useActiveConn, useActiveTab } from "./hooks";
 
 function TabBar() {
@@ -177,11 +177,42 @@ function QueryPane({ tab }: { tab: Tab }) {
   const errorRange = useMemo(() => {
     // 多条语句时一直标出失败的那条
     const b = tab.batch;
-    const r = b ? b.items.find((i) => i.run.kind === "error")?.run : tab.run;
+    const i = b ? b.items.findIndex((x) => x.run.kind === "error") : 0;
+    const r = b ? b.items[i]?.run : tab.run;
     if (r?.kind !== "error" || r.error.kind !== "db" || !r.error.position) return null;
     const loc = errorLocation(r.sql, r.error.position);
-    return { from: loc.from + r.offset, to: loc.to + r.offset };
-  }, [tab.run, tab.batch]);
+    // key：这条语句的执行标记；运行期间改了文本时，编辑器按标记移动的距离平移报错位置
+    return { from: loc.from + r.offset, to: loc.to + r.offset, key: `${tab.runSeq ?? 0}:${i}` };
+  }, [tab.run, tab.batch, tab.runSeq]);
+
+  // 编辑器左侧的执行结果标记：每条执行过的语句在开头那一行标 ✓ / ✕
+  const runMarks = useMemo((): RunMark[] => {
+    // 还没执行的语句也给一个标记（不显示），这样从运行开始它的位置就跟着编辑移动
+    const status = (k: BatchItem["run"]["kind"]): RunMarkStatus =>
+      k === "done" ? "ok" : k === "error" ? "err" : k === "running" ? "running" : k === "cancelled" ? "cancelled" : k === "skipped" ? "skipped" : "pending";
+    const word: Record<RunMarkStatus, string> = {
+      pending: "",
+      ok: t("history.status.ok"),
+      err: t("history.status.err"),
+      running: t("editor.markRunning"),
+      cancelled: t("history.status.cancel"),
+      skipped: t("batch.skipped"),
+    };
+    const preview = (sql: string) => {
+      const line = sql.trim().split("\n")[0];
+      return line.length > 60 ? `${line.slice(0, 60)}…` : line;
+    };
+    const seq = tab.runSeq ?? 0;
+    if (tab.batch) {
+      return tab.batch.items.map((it, i) => {
+        const s = status(it.run.kind);
+        return { key: `${seq}:${i}`, from: it.offset, status: s, title: `${i + 1}. ${preview(it.sql)} — ${word[s]}` };
+      });
+    }
+    if (tab.runAt == null || tab.run.kind === "idle") return [];
+    const s = status(tab.run.kind);
+    return [{ key: `${seq}:0`, from: tab.runAt, status: s, title: word[s] }];
+  }, [tab.batch, tab.run.kind, tab.runAt, tab.runSeq, t]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -239,6 +270,7 @@ function QueryPane({ tab }: { tab: Tab }) {
           onRun={(sql, offset) => void actions.run(tab.id, sql, offset)}
           onCancel={() => void actions.cancel(tab.id)}
           errorRange={errorRange}
+          runMarks={runMarks}
         />
       </div>
       <div

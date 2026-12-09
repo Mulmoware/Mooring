@@ -55,6 +55,10 @@ pub enum Reason {
     OpNotInstalled,
     ConnectionChanged,
     VaultUnlinkPending,
+    /// 标签的事务（或一批语句）所在的连接断开换了新的：事务已经没了，这条不执行
+    TransactionLost,
+    /// 另一个标签在这个会话上有未结束的事务，或一批语句还没执行完
+    SessionBusy,
 }
 
 #[derive(Debug, Clone, Serialize)]

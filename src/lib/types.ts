@@ -169,7 +169,9 @@ export type Reason =
   | "aggWrite"
   | "opNotInstalled"
   | "connectionChanged"
-  | "vaultUnlinkPending";
+  | "vaultUnlinkPending"
+  | "transactionLost"
+  | "sessionBusy";
 
 export type AppError =
   | DbError
@@ -373,6 +375,8 @@ export interface HistoryEntry {
   affected?: number;
   error?: string;
   saved: boolean;
+  /** 经 MCP 的 AI 执行的："AI · Claude Code" 之类 */
+  source?: string;
 }
 
 export interface HistoryInput {
@@ -629,4 +633,66 @@ export interface AppInfo {
   built: string;
   os: string;
   arch: string;
+}
+
+// ---------------- AI（MCP）访问 ----------------
+
+/** 表对 AI 的级别：可查 / 只给结构 / 隐藏 */
+export type AiLevel = "query" | "schema" | "hidden";
+/** 敏感字段是谁标的：按名字规则、AI、用户 */
+export type AiSource = "rule" | "ai" | "user";
+/** 敏感数据类别：secret 整个隐藏，其他换成带前缀的固定代号 */
+export type AiKind = "secret" | "phone" | "email" | "name" | "idNumber" | "bankCard" | "address" | "birthday" | "other";
+export const AI_KINDS: AiKind[] = ["secret", "phone", "email", "name", "idNumber", "bankCard", "address", "birthday", "other"];
+
+/** PostgreSQL：database 是实际库名；MySQL：database 为空、schema 是库名；MongoDB：schema 为空 */
+export interface AiTableRef {
+  database: string;
+  schema: string;
+  table: string;
+}
+
+export interface AiFieldRule extends AiTableRef {
+  column: string;
+  /** false：用户取消过，规则和 AI 不会再标回来 */
+  sensitive: boolean;
+  source: AiSource;
+  /** 早期记录没有，后端按名字推断 */
+  kind?: AiKind | null;
+}
+
+/** 按内容检测到、疑似敏感但还没决定的字段 */
+export interface AiSuggestion extends AiTableRef {
+  column: string;
+  kind: AiKind;
+}
+
+export interface AiTableRule extends AiTableRef {
+  level: AiLevel;
+}
+
+export interface AiPolicy {
+  access: boolean;
+  tables: AiTableRule[];
+  fields: AiFieldRule[];
+  suggestions: AiSuggestion[];
+}
+
+export interface AiOverview {
+  enabled: boolean;
+  /** 本平台的 MCP 支持：macOS 完整；其他类 Unix 要先开着 Mooring；Windows 还不支持 */
+  platform: "supported" | "needsApp" | "unsupported";
+  /** AI 的查询记进查询历史（和通用设置里的历史开关分开） */
+  recordHistory: boolean;
+  /** AI 客户端要启动的程序和参数 */
+  command: string;
+  args: string[];
+  connections: { id: string; access: boolean; sensitive: number; restrictedTables: number; suggestions: number }[];
+}
+
+export interface AiTableRules {
+  database: string;
+  level: AiLevel;
+  fields: AiFieldRule[];
+  suggestions: AiSuggestion[];
 }

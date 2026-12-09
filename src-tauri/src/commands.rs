@@ -83,14 +83,21 @@ impl Session {
         }
     }
 
-    fn mongo(&self) -> AppResult<&mongo::Session> {
+    pub(crate) fn pg(&self) -> AppResult<&pg::Session> {
+        match self {
+            Session::Pg(s) => Ok(s),
+            _ => Err(AppError::Invalid(Reason::WrongEngine)),
+        }
+    }
+
+    pub(crate) fn mongo(&self) -> AppResult<&mongo::Session> {
         match self {
             Session::Mongo(s) => Ok(s),
             _ => Err(AppError::Invalid(Reason::WrongEngine)),
         }
     }
 
-    fn redis(&self) -> AppResult<&redis_kv::Session> {
+    pub(crate) fn redis(&self) -> AppResult<&redis_kv::Session> {
         match self {
             Session::Redis(s) => Ok(s),
             _ => Err(AppError::Invalid(Reason::WrongEngine)),
@@ -122,8 +129,12 @@ pub struct AppState {
     pub sessions: Mutex<HashMap<String, SessionEntry>>,
     /// 正在执行查询的会话；同一会话同时只跑一条，取消才不会误伤别的语句。
     pub running: Mutex<HashSet<String>>,
+    /// 查询标签对会话的占用：会话键 → 占用（见 Lease）
+    leases: Mutex<HashMap<String, Lease>>,
     pub results: ResultStore,
     pub history: HistoryStore,
+    /// AI（MCP）访问规则
+    pub ai: crate::ai::AiStore,
     /// 正在进行的导出：任务 id → 取消标记
     pub exports: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// 配置和会话登记共用这把锁；只做内存和配置文件的短操作，不在里面等钥匙串、CLI 或数据库。
@@ -136,14 +147,18 @@ pub struct AppState {
 /// 会话用途：查询（编辑器、表数据浏览）与元数据（对象树、表结构）分开，
 /// 这样长查询执行时侧边栏和表结构仍然能打开。
 #[derive(Clone, Copy)]
-enum Purpose {
+pub(crate) enum Purpose {
     Query,
     Meta,
     /// 表数据编辑的事务单独一条连接，别的标签的查询不会混进事务里
     Edit,
     /// 导出整张表：边读边写，可能读很久，不占用查询会话
     Export,
+    /// AI 经 MCP 访问：单独的会话，总是只读，最多读 AI_MAX_ROWS 行
+    Ai,
 }
+
+pub const AI_MAX_ROWS: u32 = 1000;
 
 const SEP: char = '\u{1f}';
 
@@ -153,18 +168,21 @@ fn session_key(id: &str, db: &str, purpose: Purpose) -> String {
         Purpose::Meta => "m",
         Purpose::Edit => "e",
         Purpose::Export => "x",
+        Purpose::Ai => "a",
     };
     format!("{id}{SEP}{db}{SEP}{p}")
 }
 
 impl AppState {
-    pub fn new(configs: ConfigStore, history: HistoryStore) -> Self {
+    pub fn new(configs: ConfigStore, history: HistoryStore, ai: crate::ai::AiStore) -> Self {
         Self {
             configs,
             sessions: Mutex::default(),
             running: Mutex::default(),
+            leases: Mutex::default(),
             results: ResultStore::default(),
             history,
+            ai,
             exports: Mutex::default(),
             connections: Mutex::default(),
             keychain: Mutex::default(),
@@ -196,6 +214,11 @@ impl AppState {
     }
 
     /// 只移除仍是这一条的会话（期间可能已有别的请求重连换上了新的）
+    /// 会话还是这个键当前在用的那个（没被丢弃、没被换掉）
+    fn is_current(&self, key: &str, s: &Arc<Session>) -> bool {
+        self.sessions.lock().get(key).is_some_and(|e| Arc::ptr_eq(&e.session, s))
+    }
+
     fn evict(&self, key: &str, s: &Arc<Session>) {
         let mut sessions = self.sessions.lock();
         if sessions.get(key).is_some_and(|e| Arc::ptr_eq(&e.session, s)) {
@@ -286,7 +309,7 @@ impl AppState {
         }
     }
 
-    async fn session(&self, id: &str, db: Option<&str>, purpose: Purpose) -> AppResult<(Arc<Session>, String)> {
+    pub(crate) async fn session(&self, id: &str, db: Option<&str>, purpose: Purpose) -> AppResult<(Arc<Session>, String)> {
         let open_lock = {
             let mut connections = self.connections.lock();
             let cfg = self.configs.get(id)?;
@@ -304,7 +327,12 @@ impl AppState {
         let (cfg, db, key, live) = {
             let mut connections = self.connections.lock();
             Self::connection_for_open(&mut connections, id, &open_lock)?;
-            let cfg = self.configs.get(id)?;
+            let mut cfg = self.configs.get(id)?;
+            if matches!(purpose, Purpose::Ai) {
+                // AI 的会话不管连接怎么设都只读；会话按用途区分，不会和界面的会话混用
+                cfg.read_only = true;
+                cfg.max_rows = cfg.max_rows.min(AI_MAX_ROWS);
+            }
             let db = Self::resolve_db(&cfg, db);
             let key = session_key(id, &db, purpose);
             let live = self.live_entry(&key, None);
@@ -522,6 +550,11 @@ pub async fn delete_connection(state: State<'_, AppState>, id: String) -> AppRes
 }
 
 impl AppState {
+    /// AI 用的只读会话
+    pub async fn ai_session(&self, id: &str, db: Option<&str>) -> AppResult<Arc<Session>> {
+        Ok(self.session(id, db, Purpose::Ai).await?.0)
+    }
+
     /// 断开会话并换掉连接状态：进行中的建连回来后不能再登记会话或写入凭据
     fn forget(&self, id: &str) {
         self.connections.lock().remove(id);
@@ -537,7 +570,9 @@ impl AppState {
         let mut connections = self.connections.lock();
         connections.remove(id);
         self.clear_sessions(id);
-        self.configs.remove(id)
+        self.configs.remove(id)?;
+        let _ = self.ai.remove_connection(id);
+        Ok(())
     }
 }
 
@@ -873,21 +908,136 @@ impl Drop for RunningGuard<'_> {
 }
 
 /// 在查询会话上执行；同一会话同时只允许一条
+/// 查询标签对共用会话的占用：标签开了事务、或一批语句还没执行完时，会话归它，别的标签不能插进来
+/// （不然会混进它的事务）。没有超时：由标签结束事务、关闭标签或界面重新加载时放开
+struct Lease {
+    /// 标签 id
+    owner: String,
+    /// 占用时的那条连接；连接换了说明事务已经没了
+    session: Arc<Session>,
+    /// 按执行过的语句推断的状态，见 track_session
+    state: TxState,
+    /// 一批语句还没执行完
+    hold: bool,
+}
+
+/// 按执行成功的语句推断会话状态。只认开头的关键字，推断不准时偏向「还在事务里」：
+/// 多占一会儿只是让别的标签等一下，少占会让别的标签的语句跑进这个事务
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct TxState {
+    /// BEGIN / START TRANSACTION 之后，COMMIT / ROLLBACK 之前
+    pub in_tx: bool,
+    /// MySQL SET autocommit = 0：每条语句都开事务，直到改回 1
+    pub manual: bool,
+    /// MySQL LOCK TABLES：表锁属于会话，直到 UNLOCK TABLES
+    pub locked: bool,
+}
+
+impl TxState {
+    fn busy(self) -> bool {
+        self.in_tx || self.manual || self.locked
+    }
+}
+
+/// 去掉开头的空白和注释，取前几个词（大写）
+pub(crate) fn leading_words(sql: &str, n: usize) -> Vec<String> {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("--").or_else(|| rest.strip_prefix('#')) {
+            rest = r.find('\n').map_or("", |i| &r[i + 1..]);
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.find("*/").map_or("", |i| &r[i + 2..]);
+        } else {
+            break;
+        }
+    }
+    rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
+        .filter(|w| !w.is_empty())
+        .take(n)
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+pub(crate) fn track_session(sql: &str, st: &mut TxState) {
+    let w = leading_words(sql, 4);
+    let w: Vec<&str> = w.iter().map(String::as_str).collect();
+    // AND CHAIN：结束后马上开新事务
+    let chain = w.windows(2).any(|p| p == ["AND", "CHAIN"]);
+    match w.as_slice() {
+        ["BEGIN", ..] | ["START", "TRANSACTION", ..] | ["XA", "START" | "BEGIN", ..] => st.in_tx = true,
+        ["ROLLBACK", "TO", ..] | ["ROLLBACK", "WORK", "TO", ..] | ["ROLLBACK", "TRANSACTION", "TO", ..] => {}
+        ["COMMIT" | "END" | "ABORT" | "ROLLBACK", ..] | ["PREPARE", "TRANSACTION", ..] | ["XA", "COMMIT" | "ROLLBACK", ..] => st.in_tx = chain,
+        ["LOCK", "TABLES" | "TABLE", ..] if !st.in_tx => st.locked = true,
+        ["UNLOCK", "TABLES" | "TABLE", ..] => st.locked = false,
+        ["SET", ..] => {
+            let flat: String = sql.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+            if let Some(i) = flat.find("autocommit=") {
+                let v = &flat[i + "autocommit=".len()..];
+                if v.starts_with('0') || v.starts_with("off") || v.starts_with("false") {
+                    st.manual = true;
+                } else if v.starts_with('1') || v.starts_with("on") || v.starts_with("true") {
+                    // 改回自动提交会提交当前事务
+                    st.manual = false;
+                    st.in_tx = false;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 一批语句里的这一条：first 是第一条，more 表示后面还有
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct BatchStep {
+    pub first: bool,
+    pub more: bool,
+}
+
 async fn run_on(
     state: &AppState,
     conn_id: &str,
     database: Option<&str>,
     sql: &str,
     on_event: &Channel<QueryEvent>,
+    owner: Option<&str>,
+    step: Option<BatchStep>,
 ) -> AppResult<QuerySummary> {
     if sql.trim().is_empty() {
         return Err(AppError::Invalid(Reason::EmptySql));
     }
-    let (session, key) = state.session(conn_id, database, Purpose::Query).await?;
-    if !state.running.lock().insert(key.clone()) {
-        return Err(AppError::Invalid(Reason::QueryRunning));
-    }
-    let _guard = RunningGuard { state, id: key };
+    // 准入：取会话、核对占用、登记执行，全在占用表的锁里做完，和放开占用、丢弃连接互斥
+    let (session, key, prev) = loop {
+        let (session, key) = state.session(conn_id, database, Purpose::Query).await?;
+        let mut leases = state.leases.lock();
+        // 拿到会话之后它可能刚被丢弃（另一个请求结束了占用并断开连接）：重新取
+        if !state.is_current(&key, &session) {
+            continue;
+        }
+        let mut prev = TxState::default();
+        if let Some(l) = leases.get(&key) {
+            let mine = Some(l.owner.as_str()) == owner;
+            if !Arc::ptr_eq(&l.session, &session) {
+                // 占用时的连接已经断开换了新的：那边的事务随连接没了
+                leases.remove(&key);
+                if mine {
+                    return Err(AppError::Invalid(Reason::TransactionLost));
+                }
+            } else if !mine {
+                return Err(AppError::Invalid(Reason::SessionBusy));
+            } else {
+                prev = l.state;
+            }
+        } else if step.is_some_and(|b| !b.first) {
+            // 批次中途占用没了（连接断开或标签被关闭）：前面语句开的事务已经不在了
+            return Err(AppError::Invalid(Reason::TransactionLost));
+        }
+        if !state.running.lock().insert(key.clone()) {
+            return Err(AppError::Invalid(Reason::QueryRunning));
+        }
+        break (session, key, prev);
+    };
+    let _guard = RunningGuard { state, id: key.clone() };
     let result = state.results.create();
     let id = result.id.clone();
     let emit = |ev| {
@@ -901,6 +1051,26 @@ async fn run_on(
     if out.is_err() {
         state.results.remove(&id);
     }
+    if let Some(owner) = owner {
+        let mut st = prev;
+        match &out {
+            Ok(_) => track_session(sql, &mut st),
+            // PostgreSQL：事务已经出错，还在事务里（要 ROLLBACK）
+            Err(AppError::Db(e)) if e.code == "25P02" => st.in_tx = true,
+            Err(_) => {}
+        }
+        let hold = out.is_ok() && step.is_some_and(|b| b.more);
+        let mut leases = state.leases.lock();
+        // 执行期间占用被放开、连接被丢弃（比如标签关了）：不再登记
+        let ours = leases.get(&key).is_none_or(|l| l.owner == owner);
+        if ours {
+            if (st.busy() || hold) && state.is_current(&key, &session) && !session.is_closed() {
+                leases.insert(key.clone(), Lease { owner: owner.to_string(), session: session.clone(), state: st, hold });
+            } else {
+                leases.remove(&key);
+            }
+        }
+    }
     out
 }
 
@@ -911,8 +1081,47 @@ pub async fn run_query(
     database: Option<String>,
     sql: String,
     on_event: Channel<QueryEvent>,
+    owner: Option<String>,
+    step: Option<BatchStep>,
 ) -> AppResult<QuerySummary> {
-    run_on(&state, &conn_id, database.as_deref(), &sql, &on_event).await
+    run_on(&state, &conn_id, database.as_deref(), &sql, &on_event, owner.as_deref(), step).await
+}
+
+/// 一批语句执行完（或停下）：不再为批次占着；标签还在事务里的话继续占用
+#[tauri::command]
+pub fn end_batch(state: State<'_, AppState>, owner: String) {
+    let mut leases = state.leases.lock();
+    leases.retain(|_, l| {
+        if l.owner == owner {
+            l.hold = false;
+        }
+        l.owner != owner || l.state.busy()
+    });
+}
+
+/// 标签关闭：放开它的占用。还在事务里（或改了会话状态）的连接直接丢掉，服务端会回滚未提交的事务
+#[tauri::command]
+pub fn release_owner(state: State<'_, AppState>, owner: String) {
+    let mut leases = state.leases.lock();
+    let keys: Vec<String> = leases.iter().filter(|(_, l)| l.owner == owner).map(|(k, _)| k.clone()).collect();
+    for k in keys {
+        if let Some(l) = leases.remove(&k)
+            && l.state.busy()
+        {
+            state.evict(&k, &l.session);
+        }
+    }
+}
+
+/// 界面重新加载：之前标签的占用都作废，同样丢掉还在事务里的连接
+#[tauri::command]
+pub fn reset_leases(state: State<'_, AppState>) {
+    let mut leases = state.leases.lock();
+    for (k, l) in leases.drain() {
+        if l.state.busy() {
+            state.evict(&k, &l.session);
+        }
+    }
 }
 
 #[tauri::command]
@@ -1015,7 +1224,7 @@ pub async fn browse_table(
         Session::My(s) => mysql::browse_sql(&request, s.backslash_escapes()),
         Session::Redis(_) | Session::Mongo(_) => return Err(AppError::Invalid(Reason::WrongEngine)),
     };
-    let summary = run_on(&state, &conn_id, database.as_deref(), &sql, &on_event).await?;
+    let summary = run_on(&state, &conn_id, database.as_deref(), &sql, &on_event, None, None).await?;
     Ok(BrowseResult { summary, sql })
 }
 
@@ -1846,5 +2055,35 @@ mod vault_tests {
         ));
         // Redis 不需要
         assert!(config_from_item(preview("cache", Some(Engine::Redis), ""), &vault(false)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn tracks_transactions() {
+        let run = |stmts: &[&str]| {
+            let mut st = TxState::default();
+            for q in stmts {
+                track_session(q, &mut st);
+            }
+            st
+        };
+        assert!(run(&["begin"]).in_tx);
+        assert!(run(&["  -- note\n/* x */ START TRANSACTION READ ONLY"]).in_tx);
+        assert!(!run(&["begin", "select 1", "commit"]).busy());
+        assert!(!run(&["BEGIN", "end"]).busy());
+        assert!(run(&["begin", "savepoint a", "rollback to savepoint a"]).in_tx);
+        assert!(run(&["begin", "ROLLBACK WORK TO a"]).in_tx);
+        assert!(!run(&["begin", "rollback"]).busy());
+        assert!(run(&["begin", "commit and chain"]).in_tx);
+        assert!(!run(&["begin", "commit and no chain"]).in_tx);
+        assert!(run(&["SET autocommit = 0"]).manual);
+        assert!(!run(&["set @@session.autocommit=OFF", "set autocommit=1"]).busy());
+        assert!(run(&["LOCK TABLES t READ"]).locked);
+        assert!(!run(&["LOCK TABLES t READ", "unlock tables"]).busy());
+        assert!(!run(&["select 'begin'", "set search_path = x"]).busy());
     }
 }

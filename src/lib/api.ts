@@ -1,5 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AiKind,
+  AiLevel,
+  AiOverview,
+  AiPolicy,
+  AiTableRef,
+  AiTableRules,
   Engine,
   UnlinkMode,
   AppError,
@@ -97,8 +103,23 @@ export const api = {
   opStatus: () => invoke<OpStatus>("op_status"),
   connect: (id: string) => invoke<{ serverVersion: string }>("connect", { id }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
-  runQuery: (connId: string, database: Db, sql: string, onEvent: (e: QueryEvent) => void) =>
-    invoke<QuerySummary>("run_query", { connId, database, sql, onEvent: channel(onEvent) }),
+  /**
+   * owner：查询标签 id。标签开了事务或一批语句还没执行完时，会话归它，别的标签插不进来。
+   * step：一批语句里的第几条（first）、后面还有没有（more）；整批结束调 endBatch
+   */
+  runQuery: (
+    connId: string,
+    database: Db,
+    sql: string,
+    onEvent: (e: QueryEvent) => void,
+    owner: string | null = null,
+    step: { first: boolean; more: boolean } | null = null,
+  ) => invoke<QuerySummary>("run_query", { connId, database, sql, onEvent: channel(onEvent), owner, step }),
+  endBatch: (owner: string) => invoke<void>("end_batch", { owner }),
+  /** 标签关闭：放开占用，还在事务里的连接由后端丢掉（服务端回滚） */
+  releaseOwner: (owner: string) => invoke<void>("release_owner", { owner }),
+  /** 界面加载时：之前的占用作废 */
+  resetLeases: () => invoke<void>("reset_leases"),
   cancelQuery: (connId: string, database: Db) => invoke<void>("cancel_query", { connId, database }),
   listDatabases: (connId: string) => invoke<DatabaseList>("list_databases", { connId }),
   listSchemas: (connId: string, database: Db) => invoke<SchemaInfo[]>("list_schemas", { connId, database }),
@@ -131,6 +152,17 @@ export const api = {
   historySetSaved: (id: string, saved: boolean) => invoke<void>("history_set_saved", { id, saved }),
   historyDelete: (id: string) => invoke<void>("history_delete", { id }),
   historyClear: () => invoke<void>("history_clear"),
+  // AI（MCP）访问
+  aiOverview: () => invoke<AiOverview>("ai_overview"),
+  aiSetEnabled: (enabled: boolean) => invoke<void>("ai_set_enabled", { enabled }),
+  aiSetRecordHistory: (on: boolean) => invoke<void>("ai_set_record_history", { on }),
+  aiSetAccess: (connId: string, access: boolean) => invoke<void>("ai_set_access", { connId, access }),
+  aiRules: (connId: string) => invoke<AiPolicy>("ai_rules", { connId }),
+  aiTableRules: (connId: string, database: Db, schema: string, table: string) =>
+    invoke<AiTableRules>("ai_table_rules", { connId, database, schema, table }),
+  aiSetLevel: (connId: string, table: AiTableRef, level: AiLevel) => invoke<void>("ai_set_level", { connId, table, level }),
+  aiSetField: (connId: string, table: AiTableRef, column: string, sensitive: boolean, kind: AiKind | null = null) =>
+    invoke<void>("ai_set_field", { connId, table, column, sensitive, kind }),
   /** 整个应用的内存：主进程加 WebView 进程 */
   appMemory: () => invoke<AppMemory>("app_memory"),
   editPreview: (connId: string, database: Db, edit: TableEdit) =>

@@ -175,6 +175,7 @@ export function Sidebar() {
   const historyOpen = useStore((s) => s.history.open);
   const opVaults = useStore((s) => s.opVaults);
   const opSync = useStore((s) => s.opSync);
+  const ai = useStore((s) => s.ai);
   const upd = useUpdate().phase;
   const updateDot = hasUpdate(upd) && "info" in upd && upd.info ? t("about.available", { v: upd.info.version }) : "";
   const activeConnId = useStore((s) => {
@@ -486,6 +487,14 @@ export function Sidebar() {
                         <span className="shrink-0 rounded-[4px] bg-ac-soft px-[5px] text-[10px] font-semibold text-ac-text">{t("op.new")}</span>
                       )}
                       <EnvChip env={c.env} t={t} />
+                      {ai.enabled && ai.access.includes(c.id) && (
+                        <span
+                          title={t("ai.badgeHint")}
+                          className="shrink-0 rounded-[4px] border border-ac/50 px-[4px] text-[9.5px] leading-[14px] font-semibold text-ac-text"
+                        >
+                          AI
+                        </span>
+                      )}
                       {m.text === null ? (
                         <EngineIcon engine={c.engine ?? "postgres"} size="xs" className="ml-auto" />
                       ) : (

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { OpStatus } from "@/lib/types";
 import { AboutPane } from "@/features/update/AboutPane";
+import { AiPane } from "@/features/settings/AiPane";
 import { hasUpdate, useUpdate } from "@/features/update/update";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { LOCALES, localeName, setLocale, useLocale, useT, type MessageKey } from "@/i18n";
@@ -475,6 +476,8 @@ export function SettingsDialog() {
             <GeneralPane />
           ) : section === "about" ? (
             <AboutPane />
+          ) : section === "ai" ? (
+            <AiPane />
           ) : (
             <div className="flex flex-col gap-2">
               <h2 className={H2}>{t(`settings.${section}`)}</h2>

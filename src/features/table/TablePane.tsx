@@ -61,7 +61,7 @@ export function TablePane({ tab }: { tab: Tab }) {
       );
   else {
     const view = {
-      columns: <ColumnsView st={st} />,
+      columns: <ColumnsView st={st} connId={tab.connId} db={tt.database} />,
       indexes: <IndexesView st={st} engine={conn?.engine ?? "postgres"} />,
       fks: <FksView st={st} connId={tab.connId} db={tt.database} />,
       ddl: <DdlView st={st} connId={tab.connId} />,

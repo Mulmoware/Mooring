@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { api } from "@/lib/api";
 import { TitleBar } from "@/app/TitleBar";
 import { Sidebar } from "@/app/Sidebar";
 import { Workspace, closeTabFully } from "@/app/Workspace";
@@ -27,6 +28,8 @@ export default function App() {
       listen("open-settings", () => actions.openSettings()),
       listen("toggle-history", () => actions.toggleHistory()),
       listen("close-tab", closeActiveTab),
+      // AI 经 MCP 执行的查询记进了历史
+      listen("history-changed", () => actions.historyChanged()),
       listen("check-update", () => {
         actions.openSettings("about");
         void checkForUpdate(true);
@@ -38,7 +41,10 @@ export default function App() {
   useEffect(() => startAutoCheck(), []);
 
   useEffect(() => {
+    // 界面（重新）加载：之前标签对会话的占用作废，还在事务里的连接由后端丢掉
+    void api.resetLeases().catch(() => {});
     void actions.loadConnections();
+    void actions.loadAi();
     // 关联了 1Password 保险库且打开了启动时同步：读一次保险库
     void actions.loadOpVaults().then(() => {
       if (getGeneral().opSyncOnLaunch) void actions.syncOpVaults();

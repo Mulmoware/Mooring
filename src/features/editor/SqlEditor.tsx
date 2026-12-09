@@ -38,7 +38,11 @@ const theme = EditorView.theme({
   ".cm-error-mark": { textDecoration: "underline wavy var(--prod)", textUnderlineOffset: "3px" },
   ".cm-error-line": { backgroundColor: "var(--prod-soft)" },
   ".cm-error-gutter": { width: "20px" },
-  ".cm-error-dot": { color: "var(--prod)", fontSize: "11px", display: "flex", justifyContent: "center" },
+  ".cm-run-mark": { fontSize: "12px", fontWeight: "700", display: "flex", justifyContent: "center", cursor: "default" },
+  ".cm-run-ok": { color: "var(--ok)" },
+  ".cm-run-err": { color: "var(--prod)" },
+  ".cm-run-running": { color: "var(--busy)" },
+  ".cm-run-muted": { color: "var(--mu)" },
 });
 
 const highlight = HighlightStyle.define([
@@ -49,17 +53,76 @@ const highlight = HighlightStyle.define([
   { tag: [t.comment, t.lineComment, t.blockComment], color: "var(--cm)", fontStyle: "italic" },
 ]);
 
-// ---- 报错位置：红色波浪线 + 行背景 + 行首红点 ----
+// ---- 报错位置：红色波浪线 + 行背景 ----
 export const setErrorRange = StateEffect.define<{ from: number; to: number } | null>();
 
-class ErrorDot extends GutterMarker {
+// ---- 执行结果：每条执行过的语句在它开头那一行的左侧标 ✓ / ✕ ----
+/** pending：还没执行，不显示，只为从运行开始就跟踪位置 */
+export type RunMarkStatus = "ok" | "err" | "running" | "cancelled" | "skipped" | "pending";
+export interface RunMark {
+  /** 同一次运行里这条语句的固定标识 */
+  key: string;
+  /** 运行开始时语句在文档里的起点 */
+  from: number;
+  status: RunMarkStatus;
+  /** 鼠标悬停时的说明 */
+  title: string;
+}
+
+export const setRunMarks = StateEffect.define<RunMark[]>();
+
+/** 同一行有多条语句时，按这个顺序取最要紧的状态显示 */
+const STATUS_ORDER: RunMarkStatus[] = ["err", "running", "cancelled", "skipped", "ok"];
+const STATUS_ICON: Record<RunMarkStatus, string> = { ok: "✓", err: "✕", running: "◌", cancelled: "⊘", skipped: "–", pending: "" };
+const STATUS_CLASS: Record<RunMarkStatus, string> = {
+  ok: "cm-run-ok",
+  err: "cm-run-err",
+  running: "cm-run-running",
+  cancelled: "cm-run-muted",
+  skipped: "cm-run-muted",
+  pending: "cm-run-muted",
+};
+
+class RunMarker extends GutterMarker {
+  constructor(
+    readonly status: RunMarkStatus,
+    readonly title: string,
+  ) {
+    super();
+  }
+  eq(o: GutterMarker) {
+    return o instanceof RunMarker && o.status === this.status && o.title === this.title;
+  }
   toDOM() {
     const el = document.createElement("span");
-    el.className = "cm-error-dot";
-    el.textContent = "●";
+    el.className = `cm-run-mark ${STATUS_CLASS[this.status]}`;
+    el.textContent = STATUS_ICON[this.status];
+    el.title = this.title;
     return el;
   }
 }
+
+/** 编辑器里的标记：at 是跟着编辑移动后的位置，from 是运行开始时的位置 */
+interface PlacedMark extends RunMark {
+  at: number;
+}
+
+/**
+ * 标记跟着编辑移动（运行中或运行后改文字都不会错位）。状态更新时按 key 认出同一条语句，
+ * 只换状态、保留移动后的位置；新的一次运行 key 不同，整体换掉
+ */
+const runMarksField = StateField.define<PlacedMark[]>({
+  create: () => [],
+  update(marks, tr) {
+    if (tr.docChanged && marks.length > 0) marks = marks.map((m) => ({ ...m, at: tr.changes.mapPos(m.at, 1) }));
+    for (const e of tr.effects) {
+      if (!e.is(setRunMarks)) continue;
+      const placed = new Map(marks.map((m) => [m.key, m.at]));
+      marks = e.value.map((m) => ({ ...m, at: placed.get(m.key) ?? m.from }));
+    }
+    return marks;
+  },
+});
 
 const errorField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -81,17 +144,28 @@ const errorField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-const errorGutter = gutter({
+const runGutter = gutter({
   class: "cm-error-gutter",
   markers: (view) => {
-    const deco = view.state.field(errorField);
-    const out: { from: number; marker: GutterMarker }[] = [];
-    deco.between(0, view.state.doc.length, (from, _to, d) => {
-      if (d.spec.class === "cm-error-line") out.push({ from, marker: new ErrorDot() });
-    });
-    return RangeSet.of(out.map((o) => o.marker.range(o.from)));
+    const doc = view.state.doc;
+    // 按行合并：一行里多条语句，显示最要紧的状态，悬停列出每一条
+    const byLine = new Map<number, RunMark[]>();
+    for (const m of view.state.field(runMarksField)) {
+      if (m.status === "pending" || m.at > doc.length) continue;
+      const line = doc.lineAt(m.at).from;
+      byLine.set(line, [...(byLine.get(line) ?? []), m]);
+    }
+    const lines = [...byLine.keys()].sort((a, b) => a - b);
+    return RangeSet.of(
+      lines.map((from) => {
+        const ms = byLine.get(from)!;
+        const status = STATUS_ORDER.find((s) => ms.some((m) => m.status === s)) ?? "ok";
+        return new RunMarker(status, ms.map((m) => m.title).join("\n")).range(from);
+      }),
+    );
   },
-  initialSpacer: () => new ErrorDot(),
+  lineMarkerChange: (u) => u.docChanged || u.transactions.some((tr) => tr.effects.some((e) => e.is(setRunMarks))),
+  initialSpacer: () => new RunMarker("ok", ""),
 });
 
 export interface EditorHandle {
@@ -105,14 +179,16 @@ interface Props {
   onCursor: (line: number, col: number) => void;
   onRun: (sql: string, offset: number) => void;
   onCancel: () => void;
-  errorRange: { from: number; to: number } | null;
+  /** key：报错语句的执行标记；文本在运行期间改过时按标记移动的距离平移 */
+  errorRange: { from: number; to: number; key?: string } | null;
+  runMarks: RunMark[];
   handleRef?: React.RefObject<EditorHandle | null>;
 }
 
 /** 每个标签保留各自的 EditorState（撤销历史、光标），切换标签时换回去。 */
 const states = new Map<string, EditorState>();
 
-export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCancel, errorRange, handleRef }: Props) {
+export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCancel, errorRange, runMarks, handleRef }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const cb = useRef({ onChange, onCursor, onRun, onCancel });
@@ -128,7 +204,8 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
     };
     const extensions: Extension[] = [
       errorField,
-      errorGutter,
+      runMarksField,
+      runGutter,
       lineNumbers(),
       highlightActiveLine(),
       highlightActiveLineGutter(),
@@ -174,8 +251,21 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    const len = view.state.doc.length;
-    const range = errorRange && errorRange.from <= len ? { from: errorRange.from, to: Math.min(errorRange.to, len) } : null;
+    // 同一次运行的标记按 key 保留已移动的位置，重复交给编辑器也不会跳回旧位置
+    view.dispatch({ effects: setRunMarks.of(runMarks) });
+  }, [runMarks, tabId]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    let range: { from: number; to: number } | null = null;
+    if (errorRange) {
+      const m = errorRange.key ? view.state.field(runMarksField).find((x) => x.key === errorRange.key) : undefined;
+      const shift = m ? m.at - m.from : 0;
+      const len = view.state.doc.length;
+      const from = errorRange.from + shift;
+      if (from >= 0 && from <= len) range = { from, to: Math.min(errorRange.to + shift, len) };
+    }
     view.dispatch({ effects: setErrorRange.of(range) });
   }, [errorRange, tabId]);
 

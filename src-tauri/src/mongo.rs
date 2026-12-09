@@ -168,23 +168,23 @@ pub async fn connect(cfg: &ConnectionConfig, password: Option<&str>) -> AppResul
 }
 
 impl Session {
-    fn coll(&self, db: &str, coll: &str) -> Collection<Document> {
+    pub(crate) fn coll(&self, db: &str, coll: &str) -> Collection<Document> {
         self.client.database(db).collection::<Document>(coll)
     }
 
     /// 查询超时；0 表示不限
-    fn max_time(&self) -> Option<Duration> {
+    pub(crate) fn max_time(&self) -> Option<Duration> {
         (self.config.query_timeout > 0).then(|| Duration::from_secs(u64::from(self.config.query_timeout)))
     }
 }
 
 // ---------------- Extended JSON ----------------
 
-fn to_json(d: Document) -> Value {
+pub(crate) fn to_json(d: Document) -> Value {
     Bson::Document(d).into_canonical_extjson()
 }
 
-fn from_json(v: Value) -> AppResult<Bson> {
+pub(crate) fn from_json(v: Value) -> AppResult<Bson> {
     Bson::try_from(v).map_err(|e| bad(e.to_string()))
 }
 
@@ -242,6 +242,12 @@ pub struct CollInfo {
     pub kind: &'static str,
     /// 估计的文档数（读元数据，不扫描）；视图没有
     pub count: Option<i64>,
+}
+
+/// 是不是视图（AI 访问规则用：视图可能从别的集合取数）
+pub async fn is_view(s: &Session, db: &str, coll: &str) -> AppResult<bool> {
+    let specs: Vec<_> = s.client.database(db).list_collections().filter(doc! { "name": coll }).await?.try_collect().await?;
+    Ok(specs.first().is_some_and(|c| matches!(c.collection_type, mongodb::results::CollectionType::View)))
 }
 
 pub async fn collections(s: &Session, db: &str) -> AppResult<Vec<CollInfo>> {
@@ -559,6 +565,30 @@ pub struct IndexInfo {
     /// $indexStats：自 since 以来被查询用到的次数（mongod 重启后清零）
     pub ops: Option<i64>,
     pub since: Option<i64>,
+}
+
+/// 执行整条聚合管道（AI 访问用），最多取 limit 条。会写数据的阶段（$out / $merge）一律拒绝
+pub async fn aggregate_all(s: &Session, db: &str, coll: &str, pipeline: Vec<Value>, limit: u32) -> AppResult<Vec<Value>> {
+    let mut stages = Vec::with_capacity(pipeline.len() + 1);
+    for st in pipeline {
+        let Bson::Document(d) = from_json(st)? else { return Err(AppError::Invalid(Reason::BadDocument)) };
+        let op = d.keys().next().cloned().unwrap_or_default();
+        if d.len() != 1 || !op.starts_with('$') {
+            return Err(AppError::Invalid(Reason::BadDocument));
+        }
+        if op == "$out" || op == "$merge" {
+            return Err(AppError::Invalid(Reason::AggWrite));
+        }
+        stages.push(d);
+    }
+    stages.push(doc! { "$limit": i64::from(limit.max(1)) });
+    let c = s.coll(db, coll);
+    let mut a = c.aggregate(stages);
+    if let Some(mt) = s.max_time() {
+        a = a.max_time(mt);
+    }
+    let docs: Vec<Document> = a.await?.try_collect().await?;
+    Ok(docs.into_iter().map(to_json).collect())
 }
 
 pub async fn indexes(s: &Session, db: &str, coll: &str) -> AppResult<Vec<IndexInfo>> {

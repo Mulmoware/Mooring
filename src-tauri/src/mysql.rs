@@ -196,6 +196,31 @@ impl Session {
         let r = c.exec(sql, params).await;
         self.track(r)
     }
+
+    /// 元数据查询，各列按文本返回（AI 访问规则用）
+    pub async fn text_rows(&self, sql: &str, params: Vec<String>) -> AppResult<Vec<Vec<Option<String>>>> {
+        let rows = self.rows(sql, params.into_iter().map(Value::from).collect()).await?;
+        Ok(rows.iter().map(|r| (0..r.len()).map(|i| opt_s(r, i)).collect()).collect())
+    }
+
+    /// 结果各列的来源：(列名, Some((库, 表, 字段)))；表达式算出来的列没有来源。只准备语句，不执行
+    #[allow(clippy::type_complexity)]
+    pub async fn column_origins(&self, sql: &str) -> AppResult<Vec<(String, Option<(String, String, String)>)>> {
+        let mut c = self.conn.lock().await;
+        let stmt = c.prep(sql).await;
+        let stmt = self.track(stmt)?;
+        let out = stmt
+            .columns()
+            .iter()
+            .map(|col| {
+                let table = col.org_table_str().into_owned();
+                let origin = (!table.is_empty()).then(|| (col.schema_str().into_owned(), table, col.org_name_str().into_owned()));
+                (col.name_str().into_owned(), origin)
+            })
+            .collect();
+        let _ = c.close(stmt).await;
+        Ok(out)
+    }
 }
 
 pub fn quote_ident(s: &str) -> String {

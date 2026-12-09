@@ -49,6 +49,9 @@ pub struct HistoryEntry {
     pub error: Option<String>,
     #[serde(default)]
     pub saved: bool,
+    /// 谁执行的：空是用户自己，"AI · Claude Code" 之类是经 MCP 的 AI
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// 前端在一次执行结束后提交的内容；连接名、类型、环境由后端按配置补上
@@ -68,6 +71,9 @@ pub struct HistoryInput {
     pub affected: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// 前端提交时不填
+    #[serde(default, skip)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -140,6 +146,7 @@ impl HistoryStore {
             affected: input.affected,
             error: input.error,
             saved: false,
+            source: input.source,
         };
         let mut items = self.items.lock();
         items.push(entry.clone());
@@ -258,6 +265,7 @@ mod tests {
             rows: None,
             affected: None,
             error: None,
+            source: None,
         }
     }
 

@@ -275,6 +275,11 @@ function HistoryRow({ e, on, onPick }: { e: HistoryEntry; on: boolean; onPick: (
         <span className="truncate font-mono text-[12.5px] whitespace-nowrap">{firstLine(e.sql)}</span>
         <span className="flex items-center gap-1.5 text-[11.5px] text-mu">
           <span className="size-1.5 shrink-0 rounded-full" style={{ background: ENV_COLOR[conn?.env ?? e.env] }} />
+          {e.source && (
+            <span title={e.source} className="shrink-0 rounded-[4px] border border-ac/50 px-[4px] text-[9.5px] leading-[14px] font-semibold text-ac-text">
+              AI
+            </span>
+          )}
           <span className="truncate">
             {conn?.name ?? e.connName} · {timeText(e.at, locale)} · {metaText(e, t, locale)}
           </span>
@@ -359,6 +364,7 @@ function Detail({ e, onChanged, onDeleted }: { e: HistoryEntry; onChanged: () =>
           <b className="font-semibold">
             {dayText(e.at, t, locale)} {timeText(e.at, locale)}
           </b>
+          {e.source && <span className="rounded-[5px] bg-ac-soft px-2 py-0.5 text-[11px] font-semibold text-ac-text">{e.source}</span>}
         </div>
         <div className="flex flex-wrap gap-x-[22px] gap-y-1 text-mu">
           <span className="flex items-center gap-1.5">

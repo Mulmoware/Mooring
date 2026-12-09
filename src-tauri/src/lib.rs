@@ -1,3 +1,4 @@
+mod ai;
 mod commands;
 mod config;
 mod ddl;
@@ -9,6 +10,7 @@ mod export;
 mod glass;
 mod history;
 mod mem;
+mod mcp;
 #[cfg(target_os = "macos")]
 mod menu;
 mod mysql;
@@ -23,6 +25,11 @@ mod update;
 
 use tauri::Manager;
 
+/// AI 客户端以 `Mooring --mcp` 启动时：只转发，不开界面
+pub fn mcp_bridge() -> i32 {
+    mcp::bridge()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -35,9 +42,11 @@ pub fn run() {
             if let Err(e) = config::migrate_legacy(&dir) {
                 eprintln!("migrate legacy config: {e:?}");
             }
+            let ai = ai::AiStore::load(&dir)?;
             let configs = config::ConfigStore::load(dir)?;
             let history = history::HistoryStore::load(app.path().app_data_dir()?)?;
-            app.manage(commands::AppState::new(configs, history));
+            app.manage(commands::AppState::new(configs, history, ai));
+            mcp::start(app.handle().clone());
             #[cfg(target_os = "macos")]
             menu::install(app.handle())?;
             #[cfg(target_os = "macos")]
@@ -59,6 +68,14 @@ pub fn run() {
             let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            mcp::ai_overview,
+            mcp::ai_set_enabled,
+            mcp::ai_set_record_history,
+            mcp::ai_set_access,
+            mcp::ai_rules,
+            mcp::ai_table_rules,
+            mcp::ai_set_level,
+            mcp::ai_set_field,
             commands::list_connections,
             commands::list_groups,
             commands::add_group,
@@ -80,6 +97,9 @@ pub fn run() {
             commands::connect,
             commands::disconnect,
             commands::run_query,
+            commands::end_batch,
+            commands::release_owner,
+            commands::reset_leases,
             commands::cancel_query,
             commands::fetch_rows,
             commands::fetch_row,

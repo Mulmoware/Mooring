@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocale, useT } from "@/i18n";
 import { formatBytes, formatInt, qualifiedName } from "@/lib/format";
 import { quoteIdent } from "@/lib/engine";
-import type { DdlLine, Engine, ForeignKey, TableStructure } from "@/lib/types";
+import type { AiKind, AiLevel, AiTableRules, DdlLine, Engine, ForeignKey, TableStructure } from "@/lib/types";
+import { KindSelect } from "@/features/settings/AiPane";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { actions, engineOf } from "@/store";
+import { actions, engineOf, useStore } from "@/store";
 import { highlight } from "@/lib/sqlHighlight";
 
 const HEAD = "sticky top-0 border-b border-bd bg-side px-3 py-[9px] text-xs text-mu";
@@ -16,9 +17,70 @@ function Badge({ children, className }: { children: React.ReactNode; className: 
   return <span className={cn("rounded px-1.5 py-px text-[10px] whitespace-nowrap", className)}>{children}</span>;
 }
 
-export function ColumnsView({ st }: { st: TableStructure }) {
+/** 允许 AI 访问的连接：这张表对 AI 的级别和敏感字段（只在设置里打开了 AI 访问时显示） */
+function useAiRules(connId: string, db: string | null, st: TableStructure) {
+  const on = useStore((s) => s.ai.enabled && s.ai.access.includes(connId));
+  const [rules, setRules] = useState<AiTableRules | null>(null);
+  const [rev, setRev] = useState(0);
+  useEffect(() => {
+    if (!on) return setRules(null);
+    let live = true;
+    void api.aiTableRules(connId, db, st.schema, st.name).then(
+      (r) => live && setRules(r),
+      () => live && setRules(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [on, connId, db, st.schema, st.name, rev]);
+  if (!rules) return null;
+  const ref = { database: rules.database, schema: st.schema, table: st.name };
+  const field = (column: string) => rules.fields.find((f) => f.column === column);
+  return {
+    level: rules.level,
+    sensitive: (column: string) => !!field(column)?.sensitive,
+    source: (column: string) => field(column)?.source,
+    kind: (column: string): AiKind => field(column)?.kind ?? "other",
+    suggested: (column: string) => rules.suggestions.find((x) => x.column === column)?.kind,
+    setKind: (column: string, kind: AiKind) => void api.aiSetField(connId, ref, column, true, kind).then(() => setRev((n) => n + 1)),
+    dismiss: (column: string) => void api.aiSetField(connId, ref, column, false).then(() => setRev((n) => n + 1)),
+    setLevel: (level: AiLevel) => void api.aiSetLevel(connId, ref, level).then(() => setRev((n) => n + 1)),
+    toggle: (column: string) =>
+      void api
+        .aiSetField(connId, ref, column, !field(column)?.sensitive, rules.suggestions.find((x) => x.column === column)?.kind ?? null)
+        .then(() => setRev((n) => n + 1)),
+  };
+}
+
+function AiBar({ ai }: { ai: NonNullable<ReturnType<typeof useAiRules>> }) {
   const t = useT();
   return (
+    <div className="flex items-center gap-2.5 border-b border-bd bg-side/60 px-3 py-2 text-[12.5px]">
+      <span className="rounded-[4px] border border-ac/50 px-[4px] text-[9.5px] leading-[14px] font-semibold text-ac-text">AI</span>
+      <span className="text-mu">{t("ai.tableAccess")}</span>
+      <select
+        value={ai.level}
+        onChange={(e) => ai.setLevel(e.target.value as AiLevel)}
+        aria-label={t("ai.tableAccess")}
+        className="h-7 rounded-[7px] border border-bd bg-bg px-2 text-tx outline-none focus:border-ac"
+      >
+        {(["query", "schema", "hidden"] as const).map((l) => (
+          <option key={l} value={l}>
+            {t(`ai.level.${l}`)}
+          </option>
+        ))}
+      </select>
+      <span className="text-xs text-mu">{t("ai.tableHint")}</span>
+    </div>
+  );
+}
+
+export function ColumnsView({ st, connId, db }: { st: TableStructure; connId: string; db: string | null }) {
+  const t = useT();
+  const ai = useAiRules(connId, db, st);
+  return (
+    <>
+    {ai && <AiBar ai={ai} />}
     <div className="grid min-w-[900px] grid-cols-[44px_1.3fr_1.1fr_80px_1.3fr_1.6fr]">
       {(["col.no", "col.name", "col.type", "col.nullable", "col.default", "col.comment"] as const).map((k) => (
         <div key={k} className={HEAD}>
@@ -35,6 +97,37 @@ export function ColumnsView({ st }: { st: TableStructure }) {
               {c.pk && <Badge className="bg-warn-soft font-semibold text-warn-text">{t("badge.pk")}</Badge>}
               {c.fk && <Badge className="bg-kw-soft font-semibold text-kw">{t("badge.fk")}</Badge>}
               {c.indexed && !c.pk && <Badge className="border border-bd text-mu">{t("badge.idx")}</Badge>}
+              {ai && ai.sensitive(c.name) && (
+                <KindSelect value={ai.kind(c.name)} onChange={(k) => ai.setKind(c.name, k)} className="ml-auto" />
+              )}
+              {ai && !ai.sensitive(c.name) && ai.suggested(c.name) && (
+                <span className="ml-auto flex items-center gap-1">
+                  <span
+                    className="rounded bg-warn-soft px-1.5 py-px text-[10px] whitespace-nowrap text-warn-text"
+                    title={t("ai.suggestionsHint")}
+                  >
+                    {t("ai.looksLike", { kind: t(`ai.kind.${ai.suggested(c.name)!}`) })}
+                  </span>
+                  <button type="button" onClick={() => ai.dismiss(c.name)} className="rounded border border-bd px-1.5 py-px text-[10px] text-mu hover:bg-sel/60">
+                    {t("ai.notSensitive")}
+                  </button>
+                </span>
+              )}
+              {ai && (
+                <button
+                  type="button"
+                  onClick={() => ai.toggle(c.name)}
+                  aria-pressed={ai.sensitive(c.name)}
+                  title={ai.sensitive(c.name) ? t("ai.sensitiveOn", { source: t(`ai.source.${ai.source(c.name) ?? "user"}`) }) : t("ai.sensitiveOff")}
+                  className={cn(
+                    "rounded px-1.5 py-px text-[10px] whitespace-nowrap",
+                    !ai.sensitive(c.name) && !ai.suggested(c.name) && "ml-auto",
+                    ai.sensitive(c.name) ? "bg-prod-soft font-semibold text-prod" : "border border-dashed border-bd text-mu opacity-60 hover:opacity-100",
+                  )}
+                >
+                  {ai.sensitive(c.name) ? t("ai.masked") : t("ai.mask")}
+                </button>
+              )}
             </div>
             <div className={cn(CELL, bg, "font-mono text-kw")}>{c.typeName}</div>
             <div className={cn(CELL, bg, "whitespace-nowrap", c.notNull ? "text-tx" : "text-mu")}>{c.notNull ? "NOT NULL" : t("col.null")}</div>
@@ -49,6 +142,7 @@ export function ColumnsView({ st }: { st: TableStructure }) {
         );
       })}
     </div>
+    </>
   );
 }
 
