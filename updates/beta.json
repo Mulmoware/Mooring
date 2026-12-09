@@ -1,14 +1,14 @@
 {
-  "version": "0.3.2",
-  "notes": "{\"zh-Hans\": [[\"new\", \"表数据可以一次改多个格子：拖动或按住 ⇧ 选中一片，输入一个值填满选区；能粘贴从表格软件复制的数据，⌘C 复制选中的格子\"], [\"new\", \"点或拖动行号选行、点或拖动列名选列：复制为 INSERT / JSON / CSV、删除选中的行；整列设为同一个值、复制成 IN (…)、隐藏列\"], [\"new\", \"每个查询标签单独选连接、数据库和 schema（⌘⇧K），执行 USE 或 SET search_path 后跟着变；从侧边栏的库、表新建查询会直接定位过去\"], [\"new\", \"SQL 编辑器补全表名和字段名\"], [\"new\", \"AI 可以从 1Password 发起导入连接（你在 Mooring 里勾选并确认），也可以整理侧边栏分组（可撤销）；两项都要先在「设置 → AI」里打开\"], [\"fixed\", \"查询还在执行时关掉标签，不会再留下没结束的事务和锁；取消只会停下这个标签自己的查询\"], [\"fixed\", \"PostgreSQL 回滚、提交或 SET SCHEMA 之后，下一条语句用的 schema 正确\"], [\"fixed\", \"只看匹配行或隐藏了列时，粘贴和键盘编辑不会改到看不见的格子\"]], \"zh-Hant\": [[\"new\", \"資料表資料可以一次修改多個儲存格：拖曳或按住 ⇧ 選取一片，輸入一個值填滿選取範圍；可以貼上從試算表複製的資料，⌘C 複製選取的儲存格\"], [\"new\", \"按或拖曳列號選列、按或拖曳欄名選欄：複製為 INSERT / JSON / CSV、刪除選取的列；整欄設為同一個值、複製成 IN (…)、隱藏欄\"], [\"new\", \"每個查詢分頁單獨選擇連線、資料庫和 schema（⌘⇧K），執行 USE 或 SET search_path 後跟著改變；從側邊欄的資料庫、資料表新增查詢會直接定位過去\"], [\"new\", \"SQL 編輯器自動完成資料表名稱和欄位名稱\"], [\"new\", \"AI 可以從 1Password 發起匯入連線（你在 Mooring 中勾選並確認），也可以整理側邊欄群組（可復原）；兩項都要先在「設定 → AI」中開啟\"], [\"fixed\", \"查詢仍在執行時關閉分頁，不會再留下未結束的交易和鎖；取消只會停止這個分頁自己的查詢\"], [\"fixed\", \"PostgreSQL 回滾、提交或 SET SCHEMA 之後，下一條語句使用的 schema 正確\"], [\"fixed\", \"只看相符的列或隱藏了欄時，貼上和鍵盤編輯不會改到看不見的儲存格\"]], \"en\": [[\"new\", \"Edit many cells at once in table data: drag or shift-select a block and type one value to fill it, paste data copied from a spreadsheet, and copy cells with ⌘C\"], [\"new\", \"Click or drag row numbers and column headers to pick rows and columns: copy as INSERT / JSON / CSV, delete rows, set a whole column, copy as IN (…), or hide columns\"], [\"new\", \"Each query tab has its own connection, database and schema (⌘⇧K), following USE and SET search_path; a new query from a database or table in the sidebar opens right there\"], [\"new\", \"The SQL editor completes table and column names\"], [\"new\", \"AI can start an import from 1Password (you check the vaults and confirm in Mooring) and tidy sidebar groups (with undo); turn each on in Settings → AI first\"], [\"fixed\", \"Closing a tab while its query runs no longer leaves a transaction or locks behind, and cancel stops only that tab's own query\"], [\"fixed\", \"After ROLLBACK, COMMIT or SET SCHEMA in PostgreSQL, the next statement uses the right schema\"], [\"fixed\", \"With matching rows only or hidden columns, paste and keyboard edits never change cells you can't see\"]]}",
-  "pub_date": "2026-12-09T08:21:42Z",
+  "version": "0.3.3",
+  "notes": "{\"zh-Hans\": [[\"fixed\", \"选中一个格子后把表格滚开再直接打字，整个表格会变成空白、只剩编辑框；现在会先滚回那一格再编辑\"]], \"zh-Hant\": [[\"fixed\", \"選取一個儲存格後把表格捲開再直接打字，整個表格會變成空白、只剩編輯框；現在會先捲回那一格再編輯\"]], \"en\": [[\"fixed\", \"Typing into a selected cell after scrolling it out of view blanked the whole table except the editor; the table now scrolls back to the cell first\"]]}",
+  "pub_date": "2026-12-09T08:34:27Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1NDQ3FRdkwzSXlocWFOOXd0K0xyN1ZQbEFDQ3ZFa2VRd2ZFb1lZZmNZUXlGY1lzOTR1dFowZFRJQ0lRMG82bHllVFNMQ1l5QU03UUlpS0t3RWhQaHc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODA0NDY3CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4zLjIKbUxKaXhQNmVwektoRHR0UStlb2tSTGZCdXlCWkpiUmlScHZrb1lRNy9lMzFRT0ZVY210VUc5Sk5pblZpRS9DZGV1UjdjVTF3eWFETnZad3RoMGJMQnc9PQo=",
-      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.3.2/Mooring_0.3.2_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM1FFSHJZdTk3L0c2Q1U0RndIRUFvWHhENUk1d3h3eGUva3hUc0lITGNnMVN5cElIL2gycEI4QWRCR2JlcjFiNlJlczYrNUlMR1JZbXd5RnJNajNTSFFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODA1MjM3CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4zLjMKWk9tME5PZXVmQmZhRWpGamQ4UW5BdmZxTDM2VkZid0JveXNqMnFFR200dHdlTTRiU1BEaEI5VWVxdUhaREcxd1E1UVFaV2R5L2t2OVhpUmFaekdvQ1E9PQo=",
+      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.3.3/Mooring_0.3.3_aarch64.app.tar.gz"
     }
   },
   "mooring": {
-    "size": 11237263
+    "size": 11236311
   }
 }
