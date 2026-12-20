@@ -437,6 +437,11 @@ export function DataView({ tab, tt, st }: { tab: Tab; tt: TableTab; st: TableStr
   // 表格里显示的值是截断过的，查找要用完整的值，打开查找时一次取完这一页
   const [full, setFull] = useState<{ id: string; rows: Cell[][] } | null>(null);
   const ready = !!resultId && full?.id === resultId;
+  // 关掉查找、换了结果（翻页、刷新）：整页完整值不再有用，放掉（每格最多十万字符，一页最多几千行）
+  const stale = !!full && (!findOpen || full.id !== resultId);
+  useEffect(() => {
+    if (stale) setFull(null);
+  }, [stale]);
   useEffect(() => {
     if (!findOpen || !resultId || ready) return;
     let live = true;

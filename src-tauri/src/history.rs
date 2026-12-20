@@ -52,6 +52,36 @@ pub struct HistoryEntry {
     /// 谁执行的：空是用户自己，"AI · Claude Code" 之类是经 MCP 的 AI
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// SQL 太长，只存了开头（MAX_SQL）。界面上不让再打开或插入，免得执行半截语句
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// 历史里一条 SQL 最多存这么多字节：粘贴执行的大脚本不常驻内存、不撑大历史文件
+const MAX_SQL: usize = 64 * 1024;
+/// 报错原文最多存这么多字节
+const MAX_ERROR: usize = 8 * 1024;
+
+/// 截到 max 字节以内（按字符边界）；截了返回 true
+fn clip(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut at = max;
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    s.truncate(at);
+    true
+}
+
+fn clip_entry(e: &mut HistoryEntry) {
+    e.truncated |= clip(&mut e.sql, MAX_SQL);
+    if let Some(err) = &mut e.error
+        && clip(err, MAX_ERROR)
+    {
+        err.push('…');
+    }
 }
 
 /// 前端在一次执行结束后提交的内容；连接名、类型、环境由后端按配置补上
@@ -120,7 +150,15 @@ impl HistoryStore {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("history.jsonl");
         let items = match std::fs::read_to_string(&path) {
-            Ok(text) => text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect(),
+            // 早先版本存下的超长 SQL 也截掉
+            Ok(text) => text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .map(|mut e| {
+                    clip_entry(&mut e);
+                    e
+                })
+                .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
@@ -131,7 +169,7 @@ impl HistoryStore {
     }
 
     pub fn add(&self, cfg: &ConnectionConfig, input: HistoryInput, at: i64) -> AppResult<HistoryEntry> {
-        let entry = HistoryEntry {
+        let mut entry = HistoryEntry {
             id: uuid::Uuid::new_v4().to_string(),
             at,
             conn_id: cfg.id.clone(),
@@ -147,7 +185,9 @@ impl HistoryStore {
             error: input.error,
             saved: false,
             source: input.source,
+            truncated: false,
         };
+        clip_entry(&mut entry);
         let mut items = self.items.lock();
         items.push(entry.clone());
         if items.len() > KEEP + SLACK {
@@ -267,6 +307,22 @@ mod tests {
             error: None,
             source: None,
         }
+    }
+
+    #[test]
+    fn clips_huge_sql_on_char_boundary() {
+        let dir = std::env::temp_dir().join(format!("mooring-history-{}", uuid::Uuid::new_v4()));
+        let store = HistoryStore::load(dir.clone()).unwrap();
+        // 多字节字符跨在截断点上
+        let sql = format!("SELECT '{}'", "表".repeat(MAX_SQL));
+        let mut big = input(&sql, RunStatus::Err);
+        big.error = Some("e".repeat(MAX_ERROR * 2));
+        let e = store.add(&cfg(), big, 1).unwrap();
+        assert!(e.truncated && e.sql.len() <= MAX_SQL && sql.starts_with(&e.sql));
+        assert!(e.error.unwrap().len() <= MAX_ERROR + '…'.len_utf8());
+        let small = store.add(&cfg(), input("SELECT 1", RunStatus::Ok), 2).unwrap();
+        assert!(!small.truncated);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

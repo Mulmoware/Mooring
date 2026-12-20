@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "@/lib/api";
 import { TitleBar } from "@/app/TitleBar";
 import { Sidebar } from "@/app/Sidebar";
-import { Workspace, closeTabFully } from "@/app/Workspace";
+import { Workspace } from "@/app/Workspace";
 import { StatusBar } from "@/app/StatusBar";
 import { NewConnectionDialog } from "@/features/connections/NewConnectionDialog";
 import { SettingsDialog } from "@/features/settings/SettingsDialog";
@@ -19,7 +19,7 @@ const MAC = navigator.userAgent.includes("Mac");
 /** ⌘W / Ctrl+W：关闭当前标签页；没有标签时什么也不做，不关窗口 */
 function closeActiveTab() {
   const id = getState().activeTabId;
-  if (id) closeTabFully(id);
+  if (id) actions.closeTab(id);
 }
 
 export default function App() {

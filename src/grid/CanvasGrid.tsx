@@ -379,8 +379,8 @@ export function CanvasGrid({
     if (!sc || !cv || widths.length !== columns.length) return;
     placeInput();
     // 首块数据到达后按内容重新估算一次列宽
-    if (!userResized.current && cache.sample().length > 0 && !sampledFor.current.has(resultId)) {
-      sampledFor.current.add(resultId);
+    if (!userResized.current && cache.sample().length > 0 && sampledFor.current !== resultId) {
+      sampledFor.current = resultId;
       computeWidths();
     }
     const w = sc.clientWidth;
@@ -685,7 +685,8 @@ export function CanvasGrid({
       checkbox(ctx, off / 2, HEAD_H / 2, n === 0 ? "off" : n >= liveRows().length ? "on" : "some", palette, n === 0);
     }
   };
-  const sampledFor = useRef(new Set<string>());
+  /** 按内容估过列宽的结果（只记最近一个，表页翻页时不会越攒越多） */
+  const sampledFor = useRef<string | null>(null);
 
   useLayoutEffect(() => {
     requestDraw();

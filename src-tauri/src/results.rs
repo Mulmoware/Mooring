@@ -33,6 +33,8 @@ pub struct Column {
 
 pub struct ResultSet {
     pub id: String,
+    /// 哪个标签的结果（界面上的查询、表浏览）；标签关掉或界面重新加载时连同前端不知道 id 的一起删掉
+    tab: Option<String>,
     columns: RwLock<Vec<Column>>,
     rows: RwLock<Vec<Row>>,
     /// 估算的内存占用（行和单元格的指针 + 文本长度），状态栏的内存明细用
@@ -49,6 +51,7 @@ impl ResultSet {
     pub fn new() -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            tab: None,
             columns: RwLock::new(Vec::new()),
             rows: RwLock::new(Vec::new()),
             bytes: AtomicU64::new(0),
@@ -122,8 +125,8 @@ pub struct ResultStore {
 }
 
 impl ResultStore {
-    pub fn create(&self) -> Arc<ResultSet> {
-        let rs = Arc::new(ResultSet::new());
+    pub fn create(&self, tab: Option<&str>) -> Arc<ResultSet> {
+        let rs = Arc::new(ResultSet { tab: tab.map(str::to_owned), ..ResultSet::new() });
         self.map.lock().insert(rs.id.clone(), rs.clone());
         rs
     }
@@ -140,6 +143,16 @@ impl ResultStore {
         self.map.lock().remove(id);
     }
 
+    /// 标签关了：它的结果都删掉
+    pub fn remove_tab(&self, tab: &str) {
+        self.map.lock().retain(|_, r| r.tab.as_deref() != Some(tab));
+    }
+
+    /// 界面重新加载：之前标签的结果都没人认领了
+    pub fn remove_all_tabs(&self) {
+        self.map.lock().retain(|_, r| r.tab.is_none());
+    }
+
     /// 缓存着的结果集个数和估算的总字节数
     pub fn usage(&self) -> (u32, u64) {
         let map = self.map.lock();
@@ -153,6 +166,20 @@ mod tests {
 
     fn row(vals: &[Option<&str>]) -> Row {
         vals.iter().map(|v| v.map(Box::<str>::from)).collect()
+    }
+
+    #[test]
+    fn closing_a_tab_drops_only_its_results() {
+        let store = ResultStore::default();
+        let a = store.create(Some("tab-a")).id.clone();
+        let b = store.create(Some("tab-b")).id.clone();
+        let ai = store.create(None).id.clone();
+        store.remove_tab("tab-a");
+        assert!(store.get(&a).is_err());
+        assert!(store.get(&b).is_ok());
+        store.remove_all_tabs();
+        assert!(store.get(&b).is_err());
+        assert!(store.get(&ai).is_ok());
     }
 
     #[test]

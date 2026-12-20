@@ -4,7 +4,7 @@
 import { useSyncExternalStore } from "react";
 import { api, toAppError } from "@/lib/api";
 import type { AppError, Engine, TableDesign } from "@/lib/types";
-import { actions, getState, type Loadable } from "@/store";
+import { actions, getState, onTabClosed, type Loadable } from "@/store";
 import { t as tr } from "@/i18n";
 import { guardWrite } from "@/features/confirm/confirm";
 import { alterDraft, createDraft, statements, type Ctx, type Draft } from "./ddl";
@@ -83,9 +83,9 @@ export function useDesignerDirty(): string {
   );
 }
 
-export function forgetDesigner(tabId: string) {
+onTabClosed((tabId) => {
   if (store.delete(tabId)) emit();
-}
+});
 
 async function fetchDesign(tabId: string, keepCreate: boolean) {
   const s = store.get(tabId);

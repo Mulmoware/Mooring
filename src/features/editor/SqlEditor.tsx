@@ -17,6 +17,7 @@ import { HighlightStyle, syntaxHighlighting, bracketMatching } from "@codemirror
 import { MySQL, PostgreSQL, sql, type SQLNamespace } from "@codemirror/lang-sql";
 import { autocompletion, closeCompletion, completionKeymap } from "@codemirror/autocomplete";
 import { tags as t } from "@lezer/highlight";
+import { getState, onTabClosed } from "@/store";
 
 // 颜色全部引用 CSS 变量，切换纸白 / 暖夜时无需重建编辑器。
 const theme = EditorView.theme({
@@ -190,13 +191,22 @@ export interface SqlCompletion {
 
 /** 语言设置（方言、补全用的表和列）放在单独的格子里，换库时只换这一块，不重建编辑器 */
 const langConf = new Compartment();
-const langOf = (c: SqlCompletion | undefined) =>
+const buildLang = (c: SqlCompletion | undefined) =>
   sql({
     dialect: c?.dialect === "mysql" ? MySQL : PostgreSQL,
     upperCaseKeywords: true,
     schema: c?.schema,
     defaultSchema: c?.defaultSchema,
   });
+/** 同一个补全对象只建一次语言扩展：开着的标签共用一棵补全树（大库一棵就有几 MB） */
+const langs = new WeakMap<SqlCompletion, Extension>();
+let plainLang: Extension | undefined;
+const langOf = (c: SqlCompletion | undefined): Extension => {
+  if (!c) return (plainLang ??= buildLang(undefined));
+  let ext = langs.get(c);
+  if (!ext) langs.set(c, (ext = buildLang(c)));
+  return ext;
+};
 
 interface Props {
   tabId: string;
@@ -271,7 +281,8 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
     if (handleRef) handleRef.current = { view };
     view.focus();
     return () => {
-      states.set(tabId, view.state);
+      // 切换标签时卸载：留下状态，切回来接着用。关标签时卸载：标签已经不在了，不能再存回去
+      if (getState().tabs.some((t) => t.id === tabId)) states.set(tabId, view.state);
       view.destroy();
       viewRef.current = null;
     };
@@ -314,9 +325,7 @@ export function SqlEditor({ tabId, initialDoc, onChange, onCursor, onRun, onCanc
   return <div ref={host} className="h-full min-h-0 overflow-hidden" />;
 }
 
-export function forgetEditorState(tabId: string) {
-  states.delete(tabId);
-}
+onTabClosed((tabId) => states.delete(tabId));
 
 /**
  * 把文本插到标签编辑器的光标处（替换选中部分），返回新的全文。

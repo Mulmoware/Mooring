@@ -122,6 +122,28 @@ struct ConnectionLifecycle {
 const IDLE_CHECK: Duration = Duration::from_secs(15);
 /// 探活最多等这么久（不超过连接超时）
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// 会话闲置这么久就关掉（每个连接留最近用过的一条），下次用到时再连
+const IDLE_CLOSE: Duration = Duration::from_secs(10 * 60);
+
+/// 挑出闲置太久的会话移出表，返回给调用方在锁外释放。
+/// 每个连接最近用过的那条不动：连接仍算已连接，侧边栏状态不变。busy 的（在执行、被标签占着）也不动
+fn reap_idle<S>(sessions: &mut HashMap<String, SessionEntry<S>>, busy: impl Fn(&str) -> bool, now: Instant) -> Vec<Arc<S>> {
+    let conn_of = |k: &str| k.split(SEP).next().unwrap_or_default().to_string();
+    let mut newest: HashMap<String, (Instant, &str)> = HashMap::new();
+    for (k, e) in sessions.iter() {
+        let slot = newest.entry(conn_of(k)).or_insert((e.used, k));
+        if e.used > slot.0 {
+            *slot = (e.used, k);
+        }
+    }
+    let keep: HashSet<String> = newest.into_values().map(|(_, k)| k.to_string()).collect();
+    let stale: Vec<String> = sessions
+        .iter()
+        .filter(|(k, e)| !keep.contains(*k) && now.saturating_duration_since(e.used) >= IDLE_CLOSE && !busy(k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    stale.into_iter().filter_map(|k| sessions.remove(&k)).map(|e| e.session).collect()
+}
 
 pub struct AppState {
     pub configs: ConfigStore,
@@ -206,6 +228,16 @@ impl AppState {
         }
     }
 
+    /// 关掉闲置太久的会话（后台每分钟调一次）。会话在锁外释放：断开连接可能要等网络
+    pub fn reap_idle_sessions(&self) {
+        let reaped = {
+            let queries = self.queries.lock();
+            let mut sessions = self.sessions.lock();
+            reap_idle(&mut sessions, |k| queries.running.contains_key(k) || queries.leases.contains_key(k), Instant::now())
+        };
+        drop(reaped);
+    }
+
     fn evict(&self, key: &str, s: &Arc<Session>) {
         evict_session(&mut self.sessions.lock(), key, s);
     }
@@ -222,6 +254,15 @@ impl AppState {
 
     fn clear_sessions(&self, id: &str) {
         let prefix = format!("{id}{SEP}");
+        // 标签的占用也放掉，不然它攥着旧连接：服务端的事务和锁要等那个标签再运行或关掉才释放。
+        // 和连接被换掉时一样记下「事务已丢失」，那个标签下次运行时照样提示
+        let mut queries = self.queries.lock();
+        let leased: Vec<String> = queries.leases.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        for key in leased {
+            if let Some(lease) = queries.leases.remove(&key) {
+                queries.tx_lost.insert((lease.owner, key));
+            }
+        }
         self.sessions.lock().retain(|k, _| !k.starts_with(&prefix));
     }
 
@@ -549,6 +590,9 @@ pub async fn delete_connection(state: State<'_, AppState>, id: String) -> AppRes
 impl AppState {
     /// AI 用的只读会话
     pub async fn ai_session(&self, id: &str, db: Option<&str>) -> AppResult<Arc<Session>> {
+        // MongoDB 一个 Client 管所有库（库名作为参数传给每个命令）：不按库另建 Client，
+        // 每个 Client 自带连接池和监控任务，按库建会一直攒到断开
+        let db = if self.configs.get(id)?.engine == Engine::Mongo { None } else { db };
         Ok(self.session(id, db, Purpose::Ai).await?.0)
     }
 
@@ -569,6 +613,9 @@ impl AppState {
         self.clear_sessions(id);
         self.configs.remove(id)?;
         let _ = self.ai.remove_connection(id);
+        secret::forget(id);
+        // 钥匙串锁这一项也不再需要（持有的 guard 仍然有效，id 不会再用）
+        self.keychain.lock().remove(id);
         Ok(())
     }
 }
@@ -1191,7 +1238,7 @@ async fn run_on(
             break (session, previous);
         }
     };
-    let result = state.results.create();
+    let result = state.results.create(tag.or(owner));
     let id = result.id.clone();
     let emit = |ev| {
         let _ = on_event.send(ev);
@@ -1270,6 +1317,7 @@ pub fn end_batch(state: State<'_, AppState>, owner: String) {
 /// 标签关闭：放开它的占用。还在事务里（或改了会话状态）的连接直接丢掉，服务端会回滚未提交的事务
 #[tauri::command]
 pub fn release_owner(state: State<'_, AppState>, owner: String) {
+    state.results.remove_tab(&owner);
     let mut queries = state.queries.lock();
     if queries.owners.running.contains_key(&owner) {
         queries.owners.closed.insert(owner.clone());
@@ -1290,6 +1338,7 @@ pub fn release_owner(state: State<'_, AppState>, owner: String) {
 /// 界面重新加载：之前标签的占用都作废，同样丢掉还在事务里的连接
 #[tauri::command]
 pub fn reset_leases(state: State<'_, AppState>) {
+    state.results.remove_all_tabs();
     let mut queries = state.queries.lock();
     queries.owners.epoch += 1;
     queries.owners.closed.clear();
@@ -1548,7 +1597,17 @@ pub async fn redis_command(
     line: String,
 ) -> AppResult<String> {
     let s = redis_session(&state, &conn_id, db.as_deref()).await?;
-    redis_kv::command(s.redis()?, &line).await
+    let mut out = redis_kv::command(s.redis()?, &line).await?;
+    // KEYS *、大 hash 的 HGETALL 这类回复可能几十 MB：界面只显示开头（前端再截短并提示），不整份传过去
+    const MAX: usize = 1 << 20;
+    if out.len() > MAX {
+        let mut at = MAX;
+        while !out.is_char_boundary(at) {
+            at -= 1;
+        }
+        out.truncate(at);
+    }
+    Ok(out)
 }
 
 /// 修改类操作合在一个命令里，前端按 op 区分
@@ -2271,6 +2330,28 @@ mod vault_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+
+    #[test]
+    fn reaps_idle_sessions_but_keeps_newest_per_connection_and_busy_ones() {
+        let now = Instant::now() + IDLE_CLOSE * 2;
+        let old = now - IDLE_CLOSE - Duration::from_secs(1);
+        let entry = |n: i32, used: Instant| SessionEntry { session: Arc::new(n), used };
+        let k = |id: &str, db: &str| session_key(id, db, Purpose::Query);
+        let mut sessions = HashMap::from([
+            (k("a", "one"), entry(1, old)),
+            (k("a", "two"), entry(2, old - Duration::from_secs(5))),
+            (k("a", "busy"), entry(3, old - Duration::from_secs(9))),
+            (k("a", "fresh"), entry(4, now - Duration::from_secs(1))),
+            (k("b", ""), entry(5, old)),
+        ]);
+        let busy = k("a", "busy");
+        let reaped = reap_idle(&mut sessions, |key| key == busy, now);
+        let mut gone: Vec<i32> = reaped.iter().map(|s| **s).collect();
+        gone.sort();
+        // a 最近用过的是 fresh；b 只有一条，留着
+        assert_eq!(gone, vec![1, 2]);
+        assert!(sessions.contains_key(&k("a", "busy")) && sessions.contains_key(&k("a", "fresh")) && sessions.contains_key(&k("b", "")));
+    }
 
     #[test]
     fn reporting_lost_transaction_preserves_another_tabs_lease() {

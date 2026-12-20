@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { onTabClosed } from "@/store";
 
 /**
  * MongoDB 标签里各子页的状态（查询条件、结果、聚合管道）。
@@ -21,9 +22,9 @@ export function setTabState<T>(tabId: string, scope: string, v: T) {
   mem.set(key(tabId, scope), v);
 }
 
-export function forgetMongoTab(tabId: string) {
+onTabClosed((tabId) => {
   for (const k of [...mem.keys()]) if (k.startsWith(`${tabId}\u001f`)) mem.delete(k);
-}
+});
 
 // ---------------- 文档查询 ----------------
 

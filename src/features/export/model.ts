@@ -1,4 +1,5 @@
 import { quoteIdent } from "@/lib/engine";
+import { onTabClosed } from "@/store";
 import type { Column, Engine, ExportFormat, ExportSpec, Filter, TextEncoding } from "@/lib/types";
 
 export type ExportScope = "result" | "table" | "rows";
@@ -34,6 +35,8 @@ export function setSelectedRows(tabId: string, resultId: string, range: [number,
   if (range) selected.set(tabId, { resultId, range });
   else selected.delete(tabId);
 }
+
+onTabClosed((tabId) => selected.delete(tabId));
 
 export function selectedRows(tabId: string, resultId: string): [number, number] | null {
   const s = selected.get(tabId);

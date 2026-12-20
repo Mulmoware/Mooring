@@ -1331,7 +1331,7 @@ async fn query(state: &AppState, cfg: &ConnectionConfig, sql: &str, database: Op
         })
         .collect();
 
-    let result = state.results.create();
+    let result = state.results.create(None);
     let rid = result.id.clone();
     let summary = match &*s {
         Session::Pg(p) => pg::run_query(p, sql, result.clone(), |_| {}).await,

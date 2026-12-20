@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { api } from "@/lib/api";
 import type { Cell, Column, ColumnDef, EditValue, TableEdit, TableStructure } from "@/lib/types";
 import { DEFAULT_VALUE } from "@/grid/CanvasGrid";
+import { getState, onTabClosed } from "@/store";
 
 /**
  * 表数据页还没提交的修改，按标签保存（切换标签不丢）。
@@ -45,6 +46,8 @@ function emptyFor(resultId: string) {
 }
 
 export function updatePending(tabId: string, resultId: string, fn: (p: Pending) => Omit<Pending, "rev" | "resultId">) {
+  // 粘贴要先等取数据，期间标签可能已经关了：别把清掉的修改又加回去
+  if (!getState().tabs.some((t) => t.id === tabId)) return;
   const cur = getPending(tabId, resultId);
   store.set(tabId, { ...fn(cur), resultId, rev: cur.rev + 1 });
   emit();
@@ -53,6 +56,7 @@ export function updatePending(tabId: string, resultId: string, fn: (p: Pending) 
 export function clearPending(tabId: string) {
   if (store.delete(tabId)) emit();
 }
+onTabClosed(clearPending);
 
 export function counts(p: Pending) {
   let cells = 0;

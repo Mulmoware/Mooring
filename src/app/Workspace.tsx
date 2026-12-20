@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "@/i18n";
 import { ENV_COLOR } from "@/lib/env";
 import { cn } from "@/lib/utils";
-import { SqlEditor, forgetEditorState, type EditorHandle, type RunMark, type RunMarkStatus } from "@/features/editor/SqlEditor";
+import { SqlEditor, type EditorHandle, type RunMark, type RunMarkStatus } from "@/features/editor/SqlEditor";
 import { ContextPicker } from "@/features/editor/ContextPicker";
 import { useCompletion } from "@/features/editor/completion";
 import { ResultPanel, errorLocation } from "@/features/results/ResultPanel";
@@ -11,9 +11,8 @@ import { RedisPane } from "@/features/redis/RedisPane";
 import { HistoryPane } from "@/features/history/HistoryPane";
 import { DesignerPane } from "@/features/designer/DesignerPane";
 import { MongoPane } from "@/features/mongo/MongoPane";
-import { forgetMongoTab } from "@/features/mongo/state";
-import { forgetDesigner, useDesignerDirty } from "@/features/designer/state";
-import { clearPending, useDirtyTabs } from "@/features/table/edits";
+import { useDesignerDirty } from "@/features/designer/state";
+import { useDirtyTabs } from "@/features/table/edits";
 import { ICON } from "@/lib/icons";
 import { actions, useStore, type BatchItem, type Tab } from "@/store";
 import { useActiveConn, useActiveTab } from "./hooks";
@@ -126,7 +125,7 @@ function TabBar() {
             <button
               type="button"
               aria-label={t("tabs.close", { title })}
-              onClick={() => closeTabFully(tab.id)}
+              onClick={() => actions.closeTab(tab.id)}
               className="flex size-5 items-center justify-center rounded-md not-italic opacity-0 group-hover:opacity-100 hover:bg-sel"
             >
               ×
@@ -305,15 +304,6 @@ function Welcome() {
       )}
     </div>
   );
-}
-
-/** 关闭标签页并清掉它在各功能模块里的状态（标签上的 × 和 ⌘W 共用） */
-export function closeTabFully(id: string) {
-  forgetEditorState(id);
-  clearPending(id);
-  forgetDesigner(id);
-  forgetMongoTab(id);
-  actions.closeTab(id);
 }
 
 export function Workspace() {

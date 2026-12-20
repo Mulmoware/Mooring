@@ -6,7 +6,7 @@ import { formatBytes } from "@/lib/format";
 import type { AppError, RedisBytes, RedisKey, RedisKeyDetail, RedisOverview } from "@/lib/types";
 import { cn, isImeKey } from "@/lib/utils";
 import { CopyButton } from "@/features/table/StructureViews";
-import { recordHistory, type ConnState, type Tab } from "@/store";
+import { onTabClosed, recordHistory, type ConnState, type Tab } from "@/store";
 import { guardWrite } from "@/features/confirm/confirm";
 import { redisWrites } from "@/lib/writes";
 
@@ -134,6 +134,9 @@ interface PaneState {
   history: string[];
 }
 const cache = new Map<string, PaneState>();
+/** 控制台里一条输出最多留这么多字符：最多 200 条，每条都可能是 KEYS * 的整份回复 */
+const MAX_OUT = 64 * 1024;
+onTabClosed((tabId) => cache.delete(tabId));
 /** 状态栏要显示当前库的键数，库号变化时通知它 */
 const dbListeners = new Set<() => void>();
 export function useRedisTabDb(tabId: string | undefined): string | undefined {
@@ -149,6 +152,8 @@ export function useRedisTabDb(tabId: string | undefined): string | undefined {
 const BTN = "h-[30px] shrink-0 rounded-lg border border-bd bg-transparent px-3 whitespace-nowrap text-tx hover:bg-sel/60 disabled:opacity-50";
 /** 每次“加载更多”至少拿到这么多键，SCAN 单次的 COUNT 只是提示 */
 const PAGE_KEYS = 1000;
+/** 键列表最多累计到这么多：标签开着时一直留在内存里，再多请用匹配模式缩小范围 */
+const MAX_KEYS = 50_000;
 
 export function RedisPane({ tab, conn }: { tab: Tab; conn: ConnState }) {
   const t = useT();
@@ -382,10 +387,15 @@ export function RedisPane({ tab, conn }: { tab: Tab; conn: ConnState }) {
             {scanning ? t("redis.scanning") : t("redis.scanned", { n: String(st.keys.length), total: String(st.total) })}
           </span>
           <div className="flex-1" />
-          {st.cursor !== "0" && !scanning && (
+          {st.cursor !== "0" && !scanning && st.keys.length < MAX_KEYS && (
             <button type="button" onClick={() => void scan(false)} className="shrink-0 text-ac hover:underline">
               {t("redis.more")}
             </button>
+          )}
+          {st.cursor !== "0" && !scanning && st.keys.length >= MAX_KEYS && (
+            <span className="shrink-0" title={t("redis.capped")}>
+              {t("redis.cappedShort")}
+            </span>
           )}
           <button type="button" onClick={() => void scan(true)} disabled={scanning} className="shrink-0 hover:text-tx">
             {t("table.refresh")}
@@ -963,8 +973,9 @@ function Console({
     let entry: PaneState["console"][number];
     const started = performance.now();
     try {
-      entry = { cmd, out: await api.redisCommand(conn.id, db, cmd) };
-      if (entry.out.startsWith("(error)")) entry.err = true;
+      const out = await api.redisCommand(conn.id, db, cmd);
+      entry = { cmd, out: out.length > MAX_OUT ? `${out.slice(0, MAX_OUT)}\n${t("redis.outputClipped")}` : out };
+      if (out.startsWith("(error)")) entry.err = true;
     } catch (e) {
       entry = { cmd, out: errorText(toAppError(e), t), err: true };
     }

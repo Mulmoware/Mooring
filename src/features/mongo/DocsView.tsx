@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useLocale, useT, type T } from "@/i18n";
 import { api, toAppError } from "@/lib/api";
 import { errorText } from "@/lib/errors";
@@ -24,15 +24,17 @@ import {
   type EJ,
 } from "./shell";
 import { DocTree, cellText, compactSegs, docLines, extJson, flatColumns, getPath, jsonLines, menuArrows, plainJson, Segs } from "./render";
+import { Lazy, useRowWindow } from "./lazy";
 import { DEFAULT_LIMIT, PREFILL_EVENT, docsScope, emptyQuery, useTabState, type DocQuery } from "./state";
 
 type View = "json" | "table";
+const PAGE_BTN = "h-8 rounded-lg border border-bd px-3.5 text-tx hover:bg-sel/60 disabled:opacity-45";
 type Fmt = "pretty" | "line" | "json" | "ejson";
 
+/** 当前这一页。和 Compass 一样按页翻，只留当前页的文档，不越攒越多 */
 interface Result extends MongoFindResult {
+  /** 这一页的请求（skip 是这一页的起点） */
   req: MongoFindRequest;
-  /** 最后一批拿到几个：不满一页说明没有更多了 */
-  lastN: number;
 }
 
 /** 解析错误写成“筛选：第 12 个字符，这里缺少 }” */
@@ -121,11 +123,14 @@ export function DocsView({
   const [flipped, setFlipped] = useState<Record<string, Set<string>>>({});
   const [toast, say] = useToast();
   const seq = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
 
-  const run = async (more = false) => {
+  /** skip 给了：按上次的条件翻到从 skip 开始的那一页；没给：按输入框里的条件从第一页查 */
+  const run = async (skip?: number) => {
+    const paging = skip !== undefined && !!result;
     let req: MongoFindRequest;
-    if (more && result) {
-      req = { ...result.req, skip: (result.req.skip ?? 0) + result.docs.length };
+    if (paging) {
+      req = { ...result.req, skip };
     } else {
       const parsed: (EJ | null)[] = [];
       for (const [field, label] of [
@@ -151,17 +156,15 @@ export function DocsView({
     try {
       const r = await api.mongoFind(conn.id, db, coll, req);
       if (my !== seq.current) return;
-      setResult(
-        more && result
-          ? { ...r, docs: [...result.docs, ...r.docs], req: result.req, total: result.total, estimated: result.estimated, lastN: r.docs.length }
-          : { ...r, req, lastN: r.docs.length },
-      );
-      if (!more) recordHistory({ connId: conn.id, database: db, sql: cmd, status: "ok", elapsedMs: r.elapsedMs, rows: r.docs.length });
+      // 翻页时总数沿用第一页的（只在第一页统计）
+      setResult(paging ? { ...r, req, total: result.total, estimated: result.estimated } : { ...r, req });
+      if (paging) listRef.current?.scrollTo({ top: 0 });
+      if (!paging) recordHistory({ connId: conn.id, database: db, sql: cmd, status: "ok", elapsedMs: r.elapsedMs, rows: r.docs.length });
     } catch (e) {
       if (my !== seq.current) return;
       const err = toAppError(e);
       setError(errorText(err, t));
-      if (!more) recordHistory({ connId: conn.id, database: db, sql: cmd, status: "err", elapsedMs: 0, error: errorText(err, t) });
+      if (!paging) recordHistory({ connId: conn.id, database: db, sql: cmd, status: "err", elapsedMs: 0, error: errorText(err, t) });
     } finally {
       if (my === seq.current) setBusy(false);
     }
@@ -215,12 +218,18 @@ export function DocsView({
   };
 
   const total = result?.total;
+  const from = result?.req.skip ?? 0;
+  const limit = result?.req.limit ?? DEFAULT_LIMIT;
+  // 拿满一页、而且没到总数，就还有下一页
+  const hasNext = !!result && docs.length >= limit && (total === null || total === undefined || from + docs.length < total);
   const status = result && (
     <span className="min-w-0 shrink-[2] truncate text-xs text-mu">
       {total === null || total === undefined
-        ? t("mongo.count", { n: formatInt(docs.length, locale) })
+        ? t("mongo.count", { n: formatInt(from + docs.length, locale) })
         : t(result.estimated ? "mongo.countEstimated" : "mongo.count", { n: formatInt(total, locale) })}
-      {total !== null && total !== undefined && docs.length < total && ` · ${t("mongo.shown", { n: formatInt(docs.length, locale) })}`}
+      {docs.length > 0 &&
+        (from > 0 || hasNext) &&
+        ` · ${t("mongo.range", { from: formatInt(from + 1, locale), to: formatInt(from + docs.length, locale) })}`}
       {` · ${result.elapsedMs} ms`}
       {result.plan &&
         (result.plan.collscan ? (
@@ -248,7 +257,6 @@ export function DocsView({
     </label>
   );
 
-  const more = result && result.lastN >= result.req.limit && (total === null || total === undefined || docs.length < total);
 
   return (
     <>
@@ -313,14 +321,15 @@ export function DocsView({
         {error && <div className="font-mono text-xs break-all whitespace-pre-wrap text-prod">{error}</div>}
       </div>
 
-      <div tabIndex={-1} onKeyDown={onKey} className="relative flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto px-[18px] py-3 outline-none">
+      <div ref={listRef} tabIndex={-1} onKeyDown={onKey} className="relative flex min-h-0 flex-1 flex-col gap-2.5 overflow-auto px-[18px] py-3 outline-none">
         {result && docs.length === 0 && <div className="py-10 text-center text-mu">{t("mongo.noDocs")}</div>}
         {view === "json"
-          ? docs.map((d) => {
+          ? docs.map((d, i) => {
               const k = idKey(d);
-              return (
+              const isEditing = editing?.key === k;
+              const folds = flipped[k] ?? EMPTY;
+              const card = () => (
                 <DocCard
-                  key={k || JSON.stringify(d).slice(0, 200)}
                   doc={d}
                   fmt={fmt}
                   t={t}
@@ -329,7 +338,7 @@ export function DocsView({
                   coll={coll}
                   selected={selected === k}
                   onSelect={() => setSelected(k)}
-                  flipped={flipped[k] ?? EMPTY}
+                  flipped={folds}
                   onToggle={(path) =>
                     setFlipped((f) => {
                       const s = new Set(f[k] ?? []);
@@ -343,26 +352,42 @@ export function DocsView({
                   onCopy={copy}
                   canEdit={canEdit && k !== ""}
                   editBlocked={k === "" ? t("mongo.edit.noId") : editBlocked}
-                  editText={editing?.key === k ? editing.text : null}
+                  editText={isEditing ? editing.text : null}
                   onEdit={(text) => setEditing(text === null ? null : { key: k, text })}
                   onSaved={(msg) => {
                     setEditing(null);
                     say(msg);
-                    void run();
+                    // 留在当前页
+                    void run(result?.req.skip ?? 0);
                   }}
                 />
               );
+              return (
+                <Lazy
+                  key={k || JSON.stringify(d).slice(0, 200)}
+                  root={listRef}
+                  initial={i < 10}
+                  keep={isEditing || menu === k}
+                  sig={isEditing ? "edit" : fmt}
+                  estimate={() => cardHeight(d, fmt, folds, t)}
+                >
+                  {card}
+                </Lazy>
+              );
             })
-          : docs.length > 0 && <DocTable docs={docs} t={t} />}
-        {more && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void run(true)}
-            className="h-8 shrink-0 self-center rounded-lg border border-bd px-4 text-tx hover:bg-sel/60 disabled:opacity-60"
-          >
-            {busy ? t("mongo.querying") : t("mongo.more", { n: result!.req.limit })}
-          </button>
+          : docs.length > 0 && <DocTable docs={docs} t={t} root={listRef} />}
+        {(from > 0 || hasNext) && (
+          <div className="flex shrink-0 items-center justify-center gap-2 pt-1">
+            <button type="button" disabled={busy || from === 0} onClick={() => void run(Math.max(0, from - limit))} className={PAGE_BTN}>
+              {t("mongo.prev")}
+            </button>
+            <span className="text-xs text-mu tabular-nums">
+              {t("mongo.range", { from: formatInt(from + 1, locale), to: formatInt(from + docs.length, locale) })}
+            </span>
+            <button type="button" disabled={busy || !hasNext} onClick={() => void run(from + docs.length)} className={PAGE_BTN}>
+              {busy ? t("mongo.querying") : t("mongo.next")}
+            </button>
+          </div>
         )}
       </div>
       <Toast msg={toast} bottom={20} />
@@ -371,6 +396,18 @@ export function DocsView({
 }
 
 const EMPTY: ReadonlySet<string> = new Set();
+
+/** 卡片没画出来时按行数估高度：标题栏和边框 39px，正文上下留白 16px，每行 21px（和 DocCard 的样式对应） */
+function cardHeight(doc: EJsonDoc, fmt: Fmt, flipped: ReadonlySet<string>, t: T): number {
+  const hit = heights.get(doc);
+  if (hit?.fmt === fmt && hit.flipped === flipped) return hit.h;
+  const lines =
+    fmt === "pretty" ? docLines(doc, flipped, t).length : fmt === "line" ? 1 : (fmt === "json" ? plainJson(doc) : extJson(doc)).split("\n").length;
+  const h = 55 + lines * 21;
+  heights.set(doc, { fmt, flipped, h });
+  return h;
+}
+const heights = new WeakMap<EJsonDoc, { fmt: Fmt; flipped: ReadonlySet<string>; h: number }>();
 
 function DocCard({
   doc,
@@ -417,7 +454,7 @@ function DocCard({
   return (
     <div
       onMouseDown={onSelect}
-      className={cn("relative shrink-0 rounded-[10px] border bg-surf", editing ? "border-ac" : selected ? "border-mu/60" : "border-bd")}
+      className={cn("relative rounded-[10px] border bg-surf", editing ? "border-ac" : selected ? "border-mu/60" : "border-bd")}
     >
       <div className="flex items-center gap-2 rounded-t-[10px] border-b border-line bg-side px-3 py-1.5">
         <span className="min-w-0 truncate font-mono text-xs text-mu select-text">{doc._id === undefined ? "—" : compact(doc._id)}</span>
@@ -637,37 +674,79 @@ function DocEditor({
   );
 }
 
-function DocTable({ docs, t }: { docs: EJsonDoc[]; t: T }) {
+/** 大致的显示宽度：中日韩文字算两格 */
+const textWidth = (s: string) => {
+  let n = 0;
+  for (const ch of s) n += ch.codePointAt(0)! >= 0x1100 ? 2 : 1;
+  return n;
+};
+
+function DocTable({ docs, t, root }: { docs: EJsonDoc[]; t: T; root: RefObject<HTMLElement | null> }) {
   const cols = useMemo(() => {
     const c = flatColumns(docs);
     return c.includes("_id") ? ["_id", ...c.filter((x) => x !== "_id")] : c;
   }, [docs]);
+  const body = useRef<HTMLTableSectionElement>(null);
+  const win = useRowWindow(root, body, docs.length);
+  // 只画一部分行时，列宽会跟着画出来的内容变；表头里放一份每列最宽的内容（高度为 0），列宽就固定了
+  const widest = useMemo(
+    () =>
+      win.on
+        ? cols.map((c) => {
+            let best = "";
+            let w = 0;
+            for (const d of docs) {
+              const s = cellText(getPath(d, c), t).text.slice(0, 60);
+              const n = textWidth(s);
+              if (n > w) [best, w] = [s, n];
+            }
+            return best;
+          })
+        : null,
+    [win.on, cols, docs, t],
+  );
+  const gap = (n: number) =>
+    n > 0 && (
+      <tr aria-hidden>
+        <td colSpan={cols.length} style={{ height: n * win.rowH, padding: 0 }} />
+      </tr>
+    );
   return (
     <>
       <div className="shrink-0 overflow-auto rounded-[10px] border border-bd">
         <table className="w-full border-collapse font-mono text-[12.5px]">
           <thead>
             <tr>
-              {cols.map((c) => (
+              {cols.map((c, i) => (
                 <th key={c} className="sticky top-0 border-b border-bd bg-side px-2.5 py-2 text-left font-normal whitespace-nowrap text-mu">
                   {c}
+                  {widest && (
+                    <div aria-hidden className="h-0 max-w-[260px] overflow-hidden select-none">
+                      {widest[i]}
+                    </div>
+                  )}
                 </th>
               ))}
             </tr>
           </thead>
-          <tbody>
-            {docs.map((d, i) => (
-              <tr key={i} className={i % 2 ? "bg-zebra" : "bg-surf"}>
-                {cols.map((c) => {
-                  const v = cellText(getPath(d, c), t);
-                  return (
-                    <td key={c} title={v.text} className={cn("max-w-[280px] truncate px-2.5 py-2 whitespace-nowrap select-text", v.cls)}>
-                      {v.text}
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
+          <tbody ref={body}>
+            {gap(win.from)}
+            {docs.slice(win.from, win.to).map((d, j) => {
+              const i = win.from + j;
+              return (
+                <tr key={i} data-row className={i % 2 ? "bg-zebra" : "bg-surf"}>
+                  {cols.map((c) => {
+                    const v = cellText(getPath(d, c), t);
+                    return (
+                      <td key={c} title={v.text} className={cn("max-w-[280px] truncate px-2.5 py-2 whitespace-nowrap select-text", v.cls)}>
+                        {v.text}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+            {gap(docs.length - win.to)}
           </tbody>
         </table>
       </div>

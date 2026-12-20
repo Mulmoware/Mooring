@@ -25,6 +25,11 @@ fn entry(conn_id: &str) -> AppResult<keyring::Entry> {
     Ok(keyring::Entry::new(SERVICE, conn_id)?)
 }
 
+/// 连接删掉了：缓存里这一项也去掉（id 不会再用）
+pub fn forget(conn_id: &str) {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(conn_id);
+}
+
 pub fn set_password(conn_id: &str, password: &str) -> AppResult<()> {
     entry(conn_id)?.set_password(password)?;
     cache_put(conn_id, Some(password.to_string()));

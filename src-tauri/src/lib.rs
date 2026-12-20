@@ -46,6 +46,15 @@ pub fn run() {
             let configs = config::ConfigStore::load(dir)?;
             let history = history::HistoryStore::load(app.path().app_data_dir()?)?;
             app.manage(commands::AppState::new(configs, history, ai));
+            // 闲置太久的会话定时关掉，免得连着好几天、点过很多库后攒下一堆连接
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    tick.tick().await;
+                    handle.state::<commands::AppState>().reap_idle_sessions();
+                }
+            });
             mcp::start(app.handle().clone());
             #[cfg(target_os = "macos")]
             menu::install(app.handle())?;

@@ -20,8 +20,8 @@ const REPO: &str = "https://github.com/Mulmoware/Mooring";
 pub struct Pending {
     /// 检查到的更新
     update: Mutex<Option<Update>>,
-    /// 下载好、校验过签名的更新包
-    bytes: Mutex<Option<Vec<u8>>>,
+    /// 下载好、校验过签名的更新包已经存进 package_path（不放内存：十几 MB，可能好几天才安装）
+    ready: Mutex<bool>,
     download: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -47,6 +47,18 @@ fn err(e: impl std::fmt::Display) -> AppError {
     AppError::Io(e.to_string())
 }
 
+/// 下载好的更新包存在这里；安装时插件会再验一次签名，文件被改过也装不上
+fn package_path(app: &AppHandle) -> AppResult<std::path::PathBuf> {
+    Ok(app.path().app_cache_dir().map_err(err)?.join("pending-update.bin"))
+}
+
+fn drop_package(app: &AppHandle, pending: &Pending) {
+    *pending.ready.lock() = false;
+    if let Ok(p) = package_path(app) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// channel：stable / beta。有新版本时返回版本信息，已是最新时返回 None
 #[tauri::command]
 pub async fn update_check(app: AppHandle, pending: State<'_, Pending>, channel: String) -> AppResult<Option<UpdateInfo>> {
@@ -60,10 +72,10 @@ pub async fn update_check(app: AppHandle, pending: State<'_, Pending>, channel: 
         date: u.date.map(|d| (d.unix_timestamp_nanos() / 1_000_000) as i64),
         size: u.raw_json.pointer("/mooring/size").and_then(|v| v.as_u64()),
     });
-    // 版本变了，之前下载好的包作废
+    // 版本变了，之前下载好的包作废（也清掉上次运行留下、没装的包）
     let same = matches!((&*pending.update.lock(), &update), (Some(a), Some(b)) if a.version == b.version);
-    if !same {
-        *pending.bytes.lock() = None;
+    if !same || !*pending.ready.lock() {
+        drop_package(&app, &pending);
     }
     *pending.update.lock() = update;
     Ok(info)
@@ -71,8 +83,8 @@ pub async fn update_check(app: AppHandle, pending: State<'_, Pending>, channel: 
 
 /// 在后台下载更新包（下载时已校验签名）。被 update_cancel 取消时返回错误 "cancelled"
 #[tauri::command]
-pub async fn update_download(pending: State<'_, Pending>, on_event: Channel<DownloadEvent>) -> AppResult<()> {
-    if pending.bytes.lock().is_some() {
+pub async fn update_download(app: AppHandle, pending: State<'_, Pending>, on_event: Channel<DownloadEvent>) -> AppResult<()> {
+    if *pending.ready.lock() {
         return Ok(());
     }
     let update = pending.update.lock().clone().ok_or_else(|| err("no pending update"))?;
@@ -93,7 +105,12 @@ pub async fn update_download(pending: State<'_, Pending>, on_event: Channel<Down
     *pending.download.lock() = None;
     match result {
         Ok(Ok(bytes)) => {
-            *pending.bytes.lock() = Some(bytes);
+            let path = package_path(&app)?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(err)?;
+            }
+            std::fs::write(&path, bytes).map_err(err)?;
+            *pending.ready.lock() = true;
             Ok(())
         }
         Ok(Err(e)) => Err(err(e)),
@@ -114,8 +131,15 @@ pub fn update_cancel(pending: State<'_, Pending>) {
 pub fn update_install(app: AppHandle, restart: bool) -> AppResult<()> {
     let pending = app.state::<Pending>();
     let update = pending.update.lock().clone().ok_or_else(|| err("no pending update"))?;
-    let bytes = pending.bytes.lock().take().ok_or_else(|| err("update not downloaded"))?;
-    update.install(&bytes).map_err(err)?;
+    if !*pending.ready.lock() {
+        return Err(err("update not downloaded"));
+    }
+    let bytes = std::fs::read(package_path(&app)?).map_err(err)?;
+    let installed = update.install(&bytes);
+    drop(bytes);
+    // 装好了，或者包有问题（验签失败、读坏了）：都删掉，后者重新下载
+    drop_package(&app, &pending);
+    installed.map_err(err)?;
     *pending.update.lock() = None;
     if restart {
         app.restart();

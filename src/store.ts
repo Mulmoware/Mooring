@@ -190,6 +190,15 @@ let state: State = {
 export const metaKey = (...parts: (string | null)[]) => parts.map((p) => p ?? "").join("\u001f");
 const listeners = new Set<() => void>();
 
+/**
+ * 关标签页时要清掉的各功能模块状态（编辑器、Redis、Mongo、设计器……）。
+ * 模块自己登记，store 不反过来 import 它们；不管从哪条路径关标签都会清。
+ */
+const tabCleanups = new Set<(tabId: string) => void>();
+export function onTabClosed(fn: (tabId: string) => void) {
+  tabCleanups.add(fn);
+}
+
 function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
   state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) };
   listeners.forEach((l) => l());
@@ -234,8 +243,8 @@ async function loadInto<T>(map: MetaMap, key: string, force: boolean, fn: () => 
   }
 }
 
-/** 去掉某个连接的对象树缓存（断开、重连、刷新时） */
-function dropMeta(connId: string) {
+/** 去掉某个连接的对象树缓存（断开、重连、刷新时）；连接删掉了（removed）连展开状态一起去掉 */
+function dropMeta(connId: string, removed = false) {
   const prefix = metaKey(connId) + "\u001f";
   const keep = <T,>(m: Record<string, T>) =>
     Object.fromEntries(Object.entries(m).filter(([k]) => k !== metaKey(connId) && !k.startsWith(prefix)));
@@ -246,6 +255,7 @@ function dropMeta(connId: string) {
     structures: keep(s.structures),
     mongoDbs: keep(s.mongoDbs),
     mongoColls: keep(s.mongoColls),
+    ...(removed ? { expanded: keep(s.expanded) } : {}),
   }));
 }
 
@@ -354,6 +364,9 @@ export const actions = {
         return { ...c, status, error: p?.error };
       }),
     });
+    // 删掉的连接（手动删除、1Password 同步移除）：对象树缓存和展开状态不再有用
+    const ids = new Set(list.map((c) => c.id));
+    for (const id of prev.keys()) if (!ids.has(id)) dropMeta(id, true);
   },
 
   async addGroup(name: string) {
@@ -677,6 +690,7 @@ export const actions = {
       const activeTabId = s.activeTabId === id ? (tabs[Math.min(idx, tabs.length - 1)]?.id ?? null) : s.activeTabId;
       return { tabs, activeTabId };
     });
+    for (const fn of tabCleanups) fn(id);
   },
 
   /** 后台查询标签页里已完成的结果（释放内存用；标签页回到未运行，SQL 还在） */
@@ -766,6 +780,8 @@ async function execute(tabId: string, sql: string, offset: number, fn: () => Pro
   runTarget.set(tabId, targetOf(tab));
   try {
     const run = await attempt(tab, sql, offset, fn);
+    // 运行期间标签被关掉：结果没人看了，直接释放（关标签时还不知道结果 id，没能释放）
+    if (!state.tabs.some((t) => t.id === tabId)) return releaseResult(run);
     patchTab(tabId, (t) => ({ run: run.kind === "error" && t.table ? { ...run, sql: t.table.sql } : run }));
   } finally {
     cancelRequested.delete(tabId);

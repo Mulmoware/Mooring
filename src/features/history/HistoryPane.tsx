@@ -386,6 +386,8 @@ function Detail({ e, onChanged, onDeleted }: { e: HistoryEntry; onChanged: () =>
         ))}
       </div>
 
+      {e.truncated && <div className="mx-[22px] mt-3 text-[12.5px] text-mu">{t("history.truncated")}</div>}
+
       {e.error && (
         <div className="mx-[22px] mt-3 rounded-lg bg-prod-soft px-3.5 py-2.5 font-mono text-[12.5px] break-words text-prod select-text">{e.error}</div>
       )}
@@ -393,15 +395,21 @@ function Detail({ e, onChanged, onDeleted }: { e: HistoryEntry; onChanged: () =>
       <div className="flex flex-wrap items-center gap-2 px-[22px] py-4">
         <button
           type="button"
-          disabled={!conn}
-          title={conn ? undefined : t("history.connGone")}
+          disabled={!conn || e.truncated}
+          title={!conn ? t("history.connGone") : e.truncated ? t("history.truncated") : undefined}
           onClick={() => openEntry(e)}
           className="h-8 rounded-lg bg-ac px-3.5 font-semibold text-on-ac disabled:opacity-45"
         >
           {t("history.open")}
         </button>
         {!redis && !mongo && (
-          <button type="button" disabled={!target} title={target ? undefined : t("history.insertNone")} onClick={insert} className={BTN}>
+          <button
+            type="button"
+            disabled={!target || e.truncated}
+            title={e.truncated ? t("history.truncated") : target ? undefined : t("history.insertNone")}
+            onClick={insert}
+            className={BTN}
+          >
             {t("history.insert")}
           </button>
         )}

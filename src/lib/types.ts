@@ -383,6 +383,8 @@ export interface HistoryEntry {
   saved: boolean;
   /** 经 MCP 的 AI 执行的："AI · Claude Code" 之类 */
   source?: string;
+  /** SQL 太长，只存了开头：不能再打开或插入 */
+  truncated?: boolean;
 }
 
 export interface HistoryInput {
