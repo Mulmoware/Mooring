@@ -1,14 +1,14 @@
 {
-  "version": "0.3.5",
-  "notes": "{\"zh-Hans\": [[\"improved\", \"选中整行或整列后按 ⌘C 直接复制，制表符分隔，贴进表格软件正好一格一个值；⇧⌘C 第一行带上列名\"]], \"zh-Hant\": [[\"improved\", \"選取整列或整欄後按 ⌘C 直接複製，以定位字元分隔，貼進試算表剛好一格一個值；⇧⌘C 第一列帶上欄名\"]], \"en\": [[\"improved\", \"With whole rows or columns picked, ⌘C copies them as tab-separated text that pastes straight into a spreadsheet; ⇧⌘C adds the column names as the first line\"]]}",
-  "pub_date": "2026-12-09T18:32:29Z",
+  "version": "0.3.6",
+  "notes": "{\"zh-Hans\": [[\"improved\", \"内存占用大幅降低：关掉标签就释放结果，闲置 10 分钟的数据库连接自动断开\"], [\"improved\", \"MongoDB 文档改为按页翻，每页条数设得再大也不卡\"], [\"fixed\", \"查询没跑完就关标签，结果会一直占着内存\"]], \"zh-Hant\": [[\"improved\", \"記憶體用量大幅降低：關掉分頁就釋放結果，閒置 10 分鐘的資料庫連線自動斷開\"], [\"improved\", \"MongoDB 文件改為逐頁瀏覽，每頁筆數設得再大也不卡\"], [\"fixed\", \"查詢沒跑完就關分頁，結果會一直占著記憶體\"]], \"en\": [[\"improved\", \"Uses far less memory: closing a tab frees its results, and database sessions idle for 10 minutes close on their own\"], [\"improved\", \"MongoDB documents now page back and forth, and large page sizes stay smooth\"], [\"fixed\", \"Closing a tab while its query was still running kept the results in memory\"]]}",
+  "pub_date": "2026-12-20T15:13:44Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM2RUcGpEUU80aWE2UU5iSDc0eXE0R1JEVFl4Q1Yvd1JGOVBuQXZqNHI4NmVjai9ORzRIQTc1VkdBRUdJbkVSdzZuOHZkOGMyTVRMMjNjSVNXb3J5ZGc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODQxMTE4CWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4zLjUKMStTOElEcHZFTUdGcThOQ29wYVFyUzErVjFySWI3Yk5VL0kveHNhTSsydW9sZFpjdDB3YzU5aU1oR2RMQ2IvSEtxaG5uUmdybExKUitnYkh6bFIzQXc9PQo=",
-      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.3.5/Mooring_0.3.5_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZzNCQUZhK2ZPM2NjeHpaQ3FlQ3lkdUpDdDJLVmlFQWxPUlZReFRtNEJFZ0ZWSFhHZDlaNko1VGMxb08rWmxqcDlOZXNicFBYUTRoYUNkYyttUCtXenFWYmRLQVc2QndJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3Nzc5NTkwCWZpbGU6TW9vcmluZy5hcHAudGFyLmd6CXZlcnNpb246MC4zLjYKQm1MRGNicDZuYzFWdHd2THVweXZpbzFralMxVDJucjc0ZnhiL25QOXpXTmdadzhPai9wV3Q0c0pMRnBucWtxZVFXVmN5VmlWaEFHMExwNE11V20wQ2c9PQo=",
+      "url": "https://github.com/Mulmoware/Mooring/releases/download/v0.3.6/Mooring_0.3.6_aarch64.app.tar.gz"
     }
   },
   "mooring": {
-    "size": 11236846
+    "size": 11249931
   }
 }
